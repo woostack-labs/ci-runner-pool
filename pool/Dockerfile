@@ -16,7 +16,8 @@ ARG PLAYWRIGHT_VERSION=1.65.2
 
 USER root
 # gh for dispatch workflows; PostgreSQL 17's initdb/pg_ctl for fixture databases served on
-# 127.0.0.1; build tools for native modules; procps/xz/zip for the jobs' own scripts.
+# 127.0.0.1, plus the pgvector extension (some repos' migrations create it and fail
+# without its control file); build tools for native modules; procps/xz/zip for scripts.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
        build-essential ca-certificates curl gh git gnupg jq procps python3 unzip xz-utils zip \
@@ -26,7 +27,7 @@ RUN apt-get update \
     && echo "deb [signed-by=/usr/share/keyrings/pgdg.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" \
        > /etc/apt/sources.list.d/pgdg.list \
     && apt-get update \
-    && apt-get install -y --no-install-recommends postgresql-17 \
+    && apt-get install -y --no-install-recommends postgresql-17 postgresql-17-pgvector \
     && rm -rf /var/lib/apt/lists/*
 # Node 24 and Corepack for anything run before setup-node (the jobs still set up their own Node
 # and pnpm versions), then Chromium's and WebKit's system libraries.
