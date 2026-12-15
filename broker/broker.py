@@ -809,6 +809,7 @@ class ScaleSetListener:
         self.last_id = None
         self.opened = False
         self.waiting = {}      # job_id -> job dict from the assignment message
+        self.launched = set()  # job_ids handed to a slot but not yet started
         self.running = set()   # job_ids a runner of ours has started
         self.lost = set()      # assignments canceled before we started them
         self.lock = threading.Lock()
@@ -834,7 +835,7 @@ class ScaleSetListener:
         self.opened = True
         self.last_id = None
         with self.lock:
-            self.waiting.clear(); self.running.clear(); self.lost.clear()
+            self.waiting.clear(); self.launched.clear(); self.running.clear(); self.lost.clear()
         self.broker.log(f"{self.repo_cfg.name}: scale set {name} listening (id {self.scale_set['id']})")
 
     def handle(self, message):
@@ -849,14 +850,16 @@ class ScaleSetListener:
                     self.lost.discard(job_id)
                 elif kind == "JobStarted":
                     self.waiting.pop(job_id, None)
+                    self.launched.discard(job_id)
                     self.running.add(job_id)
                 elif kind == "JobCompleted":
-                    if job_id in self.waiting:
+                    if job_id in self.waiting or job_id in self.launched:
                         self.lost.add(job_id)
                     self.waiting.pop(job_id, None)
+                    self.launched.discard(job_id)
                     self.running.discard(job_id)
             if stats.get("totalAssignedJobs", 1) == 0:
-                self.waiting.clear(); self.running.clear()
+                self.waiting.clear(); self.launched.clear(); self.running.clear()
 
     def step(self):
         """One long poll. Returns True if a message was handled."""
@@ -897,6 +900,12 @@ class ScaleSetListener:
     def waiting_jobs(self):
         with self.lock:
             return [dict(job) for job in self.waiting.values()]
+
+    def pop_waiting(self, job_id):
+        """Move a job out of waiting at launch so it can never launch twice."""
+        with self.lock:
+            self.waiting.pop(job_id, None)
+            self.launched.add(job_id)
 
     def close(self):
         self.stopping.set()
@@ -1036,6 +1045,7 @@ class Broker:
                         "created_at": job.get("queueTime", ""), "workflow_path": ""}
             if self._launch(slot, repo_cfg, job_dict, mint=mint, poll_job=poll_job,
                             cleanup_runner=cleanup, runner_name_override=runner_name):
+                listener.pop_waiting(job_id)
                 started += 1
             else:
                 return started
