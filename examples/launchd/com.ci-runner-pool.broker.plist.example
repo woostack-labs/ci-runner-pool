@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Example launchd LaunchAgent: start the broker at login on macOS.
+     Replace <runner-root> with the folder holding this repo's clone
+     (for example /Users/you/ci-runner-pool), create the logs folder,
+     then load it with:
+       launchctl bootstrap gui/$(id -u) com.ci-runner-pool.broker.plist
+     The broker container itself has restart: unless-stopped, so this
+     agent only needs to run `docker compose up -d` once at login (which
+     also starts Docker Desktop first if you launch the app at login).
+     Disable host sleep while serving (see README): sudo pmset -a sleep 0 -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.ci-runner-pool.broker</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>-lc</string>
+        <string>cd &lt;runner-root&gt;/broker &amp;&amp; /usr/local/bin/docker compose up -d</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>&lt;runner-root&gt;/broker</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>&lt;runner-root&gt;/broker/logs/launchd.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>&lt;runner-root&gt;/broker/logs/launchd.err.log</string>
+</dict>
+</plist>

@@ -1,0 +1,56 @@
+# One JIT slot pair: a runner container sharing the network namespace of its
+# own private DinD sidecar (pattern from pool/compose.yaml, but
+# repo-scoped JIT runners instead of persistent org runners). The broker
+# renders __PROJECT__ per slot (jitpool-s1, jitpool-s2, ...) and passes the
+# per-job --jitconfig via a short-lived override file
+# (services.runner.command). Volumes persist per slot across jobs (caches);
+# containers are recreated per job. Never `docker compose up` this by hand
+# without the broker: the runner entrypoint requires --jitconfig.
+name: __PROJECT__
+
+services:
+  docker:
+    image: docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac
+    container_name: __PROJECT__-docker
+    privileged: true
+    restart: "no"
+    cpus: 1
+    mem_limit: 1g
+    command: ['--host=unix:///var/run/pool-docker/docker.sock', '--group=1001']
+    healthcheck:
+      test: ['CMD', 'docker', '--host=unix:///var/run/pool-docker/docker.sock', 'info']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    volumes:
+      - docker-data:/var/lib/docker
+      - pool-sock:/var/run/pool-docker
+      - pool-tmp:/tmp
+
+  runner:
+    image: ci-runner-pool-runner:jit
+    container_name: __PROJECT__-runner
+    network_mode: service:docker
+    depends_on:
+      docker:
+        condition: service_healthy
+    restart: "no"
+    cpus: 4
+    mem_limit: 6g
+    shm_size: 1g
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      DOCKER_HOST: unix:///var/run/pool-docker/docker.sock
+    volumes:
+      - runner-state:/srv/runner
+      - pool-sock:/var/run/pool-docker
+      - pool-tmp:/tmp
+
+volumes:
+  docker-data:
+  pool-sock:
+  pool-tmp:
+  runner-state:

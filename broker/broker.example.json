@@ -1,0 +1,28 @@
+{
+  "app_id": "REPLACE_WITH_APP_ID",
+  "installation_id": "REPLACE_WITH_INSTALLATION_ID",
+  "app_private_key_file": "/run/secrets/github-app-key.pem",
+  "mode": "poll",
+  "host_id": "pc1",
+  "max_concurrent": 3,
+  "slots": 2,
+  "poll_interval": 20,
+  "idle_timeout": 240,
+  "job_poll_interval": 10,
+  "runner_image": "ci-runner-pool-runner:jit",
+  "repos": [
+    {
+      "name": "example-owner/app-one",
+      "labels": ["app-one-ci", "app-one-release"],
+      "enabled": true,
+      "max_concurrent": 2
+    },
+    {
+      "name": "example-owner/app-two",
+      "labels": ["app-two-local"],
+      "enabled": false,
+      "max_concurrent": 2,
+      "workflows": [".github/workflows/ci.yml"]
+    }
+  ]
+}

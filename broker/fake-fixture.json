@@ -1,0 +1,17 @@
+{
+  "repos": {
+    "example-owner/app-one": {
+      "private": true,
+      "jobs": [
+        {"id": 1001, "name": "Web checkpoint", "labels": ["self-hosted", "app-one-ci"], "created_at": "2026-01-01T15:00:00Z"},
+        {"id": 1002, "name": "Release", "labels": ["self-hosted", "app-one-release"], "created_at": "2026-01-01T15:05:00Z"}
+      ]
+    },
+    "example-owner/app-two": {
+      "private": true,
+      "jobs": [
+        {"id": 2001, "name": "Test and build", "labels": ["self-hosted", "Linux", "X64", "app-two-local"], "created_at": "2026-01-01T14:00:00Z"}
+      ]
+    }
+  }
+}

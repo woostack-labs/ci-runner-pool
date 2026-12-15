@@ -1,0 +1,64 @@
+name: ci
+
+# This repository's own CI runs only on GitHub-hosted runners. It must never
+# use a self-hosted runner (the pool this repo provides is for private repos
+# whose owners opted in) and never pull_request_target.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Broker unit tests (poll + scale-set fakes included)
+        working-directory: broker
+        run: python3 -m unittest test_broker
+      - name: Secret scan (gitleaks)
+        run: |
+          version=8.28.0
+          curl --fail --location --silent --show-error \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${version}/gitleaks_${version}_linux_x64.tar.gz" \
+            --output /tmp/gitleaks.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --verbose --redact
+
+  build-amd64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build pool runner image (linux/amd64)
+        run: docker buildx build --platform linux/amd64 --load -t ci-runner-pool-runner:local pool
+      - name: Smoke check the image
+        run: docker run --rm --entrypoint bash ci-runner-pool-runner:local -c 'uname -m && go version && node --version'
+      - name: Build broker image
+        run: docker build -t ci-runner-pool-broker:local broker
+
+  build-arm64:
+    # Emulated build-only proof that the pool image builds for linux/arm64
+    # (Apple Silicon hosts). Slow by nature; the amd64 job above covers the
+    # exact-toolchain build. Never pushes any image.
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build pool runner image (linux/arm64)
+        run: docker buildx build --platform linux/arm64 --load -t ci-runner-pool-runner:local-arm64 pool
+      - name: Smoke check the image architecture
+        run: docker run --rm --platform linux/arm64 --entrypoint bash ci-runner-pool-runner:local-arm64 -c 'uname -m && go version'

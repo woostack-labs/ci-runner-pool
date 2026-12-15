@@ -1,0 +1,35 @@
+# jit-pool broker on one host (Windows PC under Docker Desktop, a Mac under
+# Docker Desktop/OrbStack/Colima, or a Linux box). The GitHub App private key
+# lives on the host at ./secrets/github-app-key.pem and is mounted read-only;
+# it is never an env var, never in the image, and never visible to job
+# containers (jobs run in separate slot containers whose Docker daemon is a
+# private DinD sidecar, not this host daemon). broker.json (App/installation
+# IDs and caps; no secrets) is likewise mounted read-only from the host and
+# is git-ignored — copy broker.example.json to broker.json first.
+# The broker needs the host Docker socket to start slot pairs, which makes
+# the broker container root-equivalent inside the Docker VM; treat this
+# host as trusted CI infrastructure. It publishes no ports.
+# Socket path: /var/run/docker.sock works on Docker Desktop (Windows and
+# macOS) and most Linux setups. On OrbStack the socket is also linked at
+# /var/run/docker.sock inside containers that mount it; with Colima, pass
+# --mount type=bind,... or set DOCKER_HOST and adjust the mount below.
+name: ci-runner-pool
+
+services:
+  broker:
+    build: .
+    image: ci-runner-pool-broker:local
+    container_name: ci-runner-pool-broker
+    restart: unless-stopped
+    environment:
+      BROKER_CONFIG: /app/broker.json
+    volumes:
+      - ./slots:/app/slots
+      - ./broker.json:/app/broker.json:ro
+      - ./secrets/github-app-key.pem:/run/secrets/github-app-key.pem:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

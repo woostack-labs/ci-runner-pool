@@ -1,0 +1,9 @@
+# Operator-local files: never commit these.
+broker.json
+secrets/
+slots/
+*.override.yaml
+
+__pycache__/
+*.pyc
+.DS_Store

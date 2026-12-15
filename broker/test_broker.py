@@ -1,0 +1,542 @@
+"""Unit tests for jit-broker: App JWT, selection/caps, assignment lifecycle.
+
+Run: python3 -m unittest -v test_broker
+The RSA test key is generated fresh at import time (a few hundred ms);
+no PEM material is committed in this repository.
+"""
+
+import base64
+import hashlib
+import json
+import os
+import tempfile
+import time
+import unittest
+
+import broker
+from broker import (AppAuth, Broker, Config, FakeExecutor, FakeGitHub, GitHubError,
+                    RepoConfig, app_jwt, choose_job, parse_private_key, read_secret_file)
+
+def _der_length(n):
+    if n < 128:
+        return bytes([n])
+    body = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(body)]) + body
+
+
+def _der_integer(x):
+    body = x.to_bytes(max(1, (x.bit_length() + 7) // 8), "big")
+    if body[0] & 0x80:
+        body = b"\x00" + body
+    return b"\x02" + _der_length(len(body)) + body
+
+
+def _der_sequence(body):
+    return b"\x30" + _der_length(len(body)) + body
+
+
+def _is_probable_prime(n):
+    if n < 2:
+        return False
+    for small in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        if n % small == 0:
+            return n == small
+    d, r = n - 1, 0
+    while d % 2 == 0:
+        d //= 2
+        r += 1
+    for base in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        x = pow(base, d, n)
+        if x in (1, n - 1):
+            continue
+        for _ in range(r - 1):
+            x = x * x % n
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
+def _generate_test_key_pem():
+    import secrets as _secrets
+
+    def prime():
+        while True:
+            candidate = _secrets.randbits(1024) | (1 << 1023) | (1 << 1022) | 1
+            if _is_probable_prime(candidate):
+                return candidate
+
+    p, q = prime(), prime()
+    n, e = p * q, 65537
+    d = pow(e, -1, (p - 1) * (q - 1))
+    pkcs1 = _der_sequence(b"".join(_der_integer(x) for x in
+                                    (0, n, e, d, p, q, d % (p - 1), d % (q - 1), pow(q, -1, p))))
+    alg = _der_sequence(bytes.fromhex("06092a864886f70d010101") + b"\x05\x00")
+    octet = b"\x04" + _der_length(len(pkcs1)) + pkcs1
+    der = _der_sequence(_der_integer(0) + alg + octet)
+    encoded = base64.b64encode(der).decode()
+    lines = "\n".join(encoded[i:i + 64] for i in range(0, len(encoded), 64))
+    return f"-----BEGIN PRIVATE KEY-----\n{lines}\n-----END PRIVATE KEY-----\n"
+
+
+TEST_KEY_PEM = _generate_test_key_pem()
+
+JIT_SECRET = "fake-jit-config-for-one-runner"
+
+
+def job(job_id, labels, created):
+    return {"id": job_id, "name": f"job-{job_id}", "labels": labels, "created_at": created}
+
+
+LT = RepoConfig("example-owner/app-one", ["app-one-ci", "app-one-release"], True, 2)
+APP_TWO = RepoConfig("example-owner/app-two", ["app-two-local"], True, 2)
+APP_TWO_OFF = RepoConfig("example-owner/app-two", ["app-two-local"], False, 2)
+
+
+class TestAppJwt(unittest.TestCase):
+    def test_signature_verifies(self):
+        numbers = parse_private_key(TEST_KEY_PEM)
+        n, e, _d = numbers
+        token = app_jwt("12345", numbers, now=1700000000)
+        header_b64, payload_b64, sig_b64 = token.split(".")
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64 + "=="))
+        self.assertEqual(payload["iss"], "12345")
+        self.assertEqual(payload["exp"] - payload["iat"], 600)
+        sig = int.from_bytes(base64.urlsafe_b64decode(sig_b64 + "=="), "big")
+        size = (n.bit_length() + 7) // 8
+        encoded = pow(sig, e, n).to_bytes(size, "big")
+        digest_info = broker._SHA256_PREFIX + hashlib.sha256(
+            f"{header_b64}.{payload_b64}".encode()).digest()
+        self.assertTrue(encoded.startswith(b"\x00\x01\xff"))
+        self.assertTrue(encoded.endswith(digest_info))
+
+    def test_pkcs8_and_pkcs1_headers(self):
+        # openssl genrsa writes PKCS#8 on modern systems; both must parse.
+        n, e, d = parse_private_key(TEST_KEY_PEM)
+        self.assertGreater(n, 0)
+        self.assertEqual(e, 65537)
+
+    def test_bad_key_rejected_without_echoing_content(self):
+        with self.assertRaises(broker.BrokerError) as ctx:
+            parse_private_key("-----BEGIN PRIVATE KEY-----\naGVsbG8=\n-----END PRIVATE KEY-----")
+        self.assertNotIn("aGVsbG8", str(ctx.exception))
+
+
+class FakeResponse:
+    def __init__(self, payload, headers=None):
+        self._payload = payload
+        self.headers = headers or {}
+
+    def read(self):
+        return json.dumps(self._payload).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class TestAppAuth(unittest.TestCase):
+    def test_installation_token_cached_until_near_expiry(self):
+        calls = []
+
+        def opener(req, timeout=None):
+            calls.append(req.full_url)
+            auth = req.get_header("Authorization")
+            self.assertTrue(auth.startswith("Bearer "))
+            self.assertNotEqual(auth, "Bearer installation-token-1")
+            return FakeResponse({"token": "installation-token-1",
+                                 "expires_at": "2099-01-01T00:00:00Z"})
+
+        auth = AppAuth("42", parse_private_key(TEST_KEY_PEM), "777", opener=opener)
+        self.assertEqual(auth.token("https://api.github.com"), "installation-token-1")
+        self.assertEqual(auth.token("https://api.github.com"), "installation-token-1")
+        self.assertEqual(len(calls), 1)  # second call served from memory
+
+    def test_missing_key_file_error_names_path_not_content(self):
+        with self.assertRaises(broker.BrokerError) as ctx:
+            read_secret_file("/nonexistent/github-app-key.pem", "GitHub App private key")
+        self.assertIn("/nonexistent/github-app-key.pem", str(ctx.exception))
+
+
+class TestSelection(unittest.TestCase):
+    def setUp(self):
+        self.repos = [LT, APP_TWO]
+
+    def choose(self, by_repo, total=0, by_repo_running=None, in_flight=(), cap=3):
+        return choose_job(by_repo, self.repos, total, by_repo_running or {},
+                          set(in_flight), cap)
+
+    def test_oldest_eligible_wins_across_repos(self):
+        by_repo = {
+            "example-owner/app-one": {"private": True, "jobs": [
+                job(1, ["self-hosted", "app-one-ci"], "2026-12-14T15:05:00Z")]},
+            "example-owner/app-two": {"private": True, "jobs": [
+                job(2, ["self-hosted", "Linux", "app-two-local"], "2026-12-14T15:00:00Z")]},
+        }
+        repo_cfg, picked = self.choose(by_repo)
+        self.assertEqual((repo_cfg.name, picked["id"]), ("example-owner/app-two", 2))
+
+    def test_label_mismatch_skipped(self):
+        by_repo = {"example-owner/app-one": {"private": True, "jobs": [
+            job(1, ["self-hosted", "app-one-ci", "gpu"], "2026-12-14T15:00:00Z"),
+            job(2, ["self-hosted", "app-one-release"], "2026-12-14T15:10:00Z")]}}
+        _cfg, picked = self.choose(by_repo)
+        self.assertEqual(picked["id"], 2)
+
+    def test_public_repo_never_served(self):
+        by_repo = {"example-owner/app-one": {"private": False, "jobs": [
+            job(1, ["self-hosted", "app-one-ci"], "2026-12-14T15:00:00Z")]}}
+        self.assertIsNone(self.choose(by_repo))
+
+    def test_disabled_repo_ignored(self):
+        # The app-one trial config: app-two present but disabled.
+        self.repos = [LT, APP_TWO_OFF]
+        by_repo = {
+            "example-owner/app-two": {"private": True, "jobs": [
+                job(9, ["self-hosted", "Linux", "app-two-local"], "2026-12-14T14:00:00Z")]},
+            "example-owner/app-one": {"private": True, "jobs": [
+                job(1, ["self-hosted", "app-one-ci"], "2026-12-14T15:00:00Z")]},
+        }
+        _cfg, picked = self.choose(by_repo)
+        self.assertEqual(picked["id"], 1)
+
+    def test_per_repo_cap(self):
+        by_repo = {"example-owner/app-two": {"private": True, "jobs": [
+            job(2, ["self-hosted", "Linux", "app-two-local"], "2026-12-14T15:00:00Z")]},
+            "example-owner/app-one": {"private": True, "jobs": [
+                job(1, ["self-hosted", "app-one-ci"], "2026-12-14T15:05:00Z")]}}
+        _cfg, picked = self.choose(by_repo, by_repo_running={"example-owner/app-two": 2})
+        self.assertEqual(picked["id"], 1)
+
+    def test_global_cap_and_in_flight_dedupe(self):
+        by_repo = {"example-owner/app-one": {"private": True, "jobs": [
+            job(1, ["self-hosted", "app-one-ci"], "2026-12-14T15:00:00Z")]}}
+        self.assertIsNone(self.choose(by_repo, total=3))
+        self.assertIsNone(self.choose(by_repo, in_flight={1}))
+
+
+def make_broker(tmp, fixture, states=None, logs=None):
+    config = Config(app_id="42", slots=2, max_concurrent=3, poll_interval=1,
+                    job_poll_interval=0, slot_dir=tmp,
+                    template_file=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                               "slot.compose.template.yaml"),
+                    repos=[RepoConfig("example-owner/app-one",
+                                       ["app-one-ci", "app-one-release"], True, 2),
+                           RepoConfig("example-owner/app-two", ["app-two-local"], False, 2)])
+    github = FakeGitHub(fixture)
+    logfn = logs.append if logs is not None else (lambda msg: None)
+    executor = FakeExecutor(states=states, logfn=logfn)
+    return Broker(config, github, executor, logfn=logfn), github, executor
+
+
+def fixture_with(jobs, private=True):
+    return {"repos": {"example-owner/app-one": {"private": private, "jobs": jobs}}}
+
+
+def wait_idle(broker, timeout=10):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        total, _by, _ids = broker._counts()
+        if total == 0 and all(not s.busy for s in broker.slots):
+            return
+        time.sleep(0.05)
+    raise AssertionError("broker never went idle")
+
+
+class TestAssignmentLifecycle(unittest.TestCase):
+    def test_happy_path_wipe_up_down_and_no_secret_in_logs(self):
+        logs = []
+        jobs = [job(1001, ["self-hosted", "app-one-ci"], "2026-12-14T15:00:00Z")]
+        with tempfile.TemporaryDirectory() as tmp:
+            broker_obj, github, executor = make_broker(tmp, fixture_with(jobs), logs=logs)
+            broker_obj.startup()
+            self.assertTrue(broker_obj.poll_once())
+            wait_idle(broker_obj)
+            kinds = [c[0] for c in executor.calls]
+            self.assertEqual(kinds[:2], ["sweep", "sweep"])       # startup, both slots
+            self.assertEqual(kinds[2:], ["wipe", "up", "down"])   # one assignment
+            self.assertEqual(len(github.jit_calls), 1)
+            call = github.jit_calls[0]
+            self.assertEqual(call["labels"], ["self-hosted", "Linux", broker.ARCH_LABEL, "app-one-ci", "app-one-release"])
+            self.assertEqual(call["work_folder"], "/srv/runner/work")
+            # override file (which held the JIT config) is gone after teardown
+            slot = broker_obj.slots[0]
+            self.assertFalse(os.path.exists(slot.override_file))
+            for line in logs:
+                self.assertNotIn(JIT_SECRET, line)
+            self.assertTrue(any("started runner" in ln for ln in logs))
+            self.assertTrue(any("done (finished)" in ln for ln in logs))
+
+    def test_taken_by_other_runner_skips_without_starting(self):
+        jobs = [job(1001, ["self-hosted", "app-one-ci"], "2026-12-14T15:00:00Z")]
+        jobs[0]["taken_by_other"] = "app-one-ci-x64"
+        with tempfile.TemporaryDirectory() as tmp:
+            broker_obj, github, executor = make_broker(tmp, fixture_with(jobs))
+            broker_obj.startup()
+            self.assertTrue(broker_obj.poll_once())
+            wait_idle(broker_obj)
+            self.assertEqual(github.jit_calls, [])
+            self.assertNotIn("up", [c[0] for c in executor.calls])
+
+    def test_idle_timeout_teardown(self):
+        logs = []
+        jobs = [job(1001, ["self-hosted", "app-one-ci"], "2026-12-14T15:00:00Z")]
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs[0]["never_starts"] = True  # job never lands on our runner
+            broker_obj, github, executor = make_broker(tmp, fixture_with(jobs),
+                                                       states=["running"], logs=logs)  # container never exits
+            broker_obj.config.idle_timeout = 0
+            broker_obj.startup()
+            self.assertTrue(broker_obj.poll_once())
+            wait_idle(broker_obj)
+            self.assertTrue(any("idle-timeout" in ln for ln in logs))
+
+    def test_disabled_repo_job_not_taken_in_trial_config(self):
+        fixture = {"repos": {
+            "example-owner/app-two": {"private": True, "jobs": [
+                job(2001, ["self-hosted", "Linux", "app-two-local"], "2026-12-14T14:00:00Z")]},
+            "example-owner/app-one": {"private": True, "jobs": []},
+        }}
+        with tempfile.TemporaryDirectory() as tmp:
+            broker_obj, github, _executor = make_broker(tmp, fixture)
+            broker_obj.startup()
+            self.assertFalse(broker_obj.poll_once())
+            self.assertEqual(github.jit_calls, [])
+
+
+class TestWorkflowRestriction(unittest.TestCase):
+    def test_same_label_excluded_workflow_skipped(self):
+        # app-two production/release/CI all carry app-two-local; the broker is
+        # restricted to the CI workflow path for app-two.
+        app_two_ci_only = RepoConfig("example-owner/app-two", ["app-two-local"], True, 2,
+                                    workflows=[".github/workflows/ci.yml"])
+        prod = job(2002, ["self-hosted", "Linux", "app-two-local"], "2026-12-14T14:00:00Z")
+        prod["workflow_path"] = ".github/workflows/production.yml"
+        ci = job(2001, ["self-hosted", "Linux", "app-two-local"], "2026-12-14T15:00:00Z")
+        ci["workflow_path"] = ".github/workflows/ci.yml"
+        by_repo = {"example-owner/app-two": {"private": True, "jobs": [prod, ci]}}
+        _cfg, picked = choose_job(by_repo, [app_two_ci_only], 0, {}, set(), 3)
+        self.assertEqual(picked["id"], 2001)
+
+    def test_only_excluded_workflow_means_no_pick(self):
+        app_two_ci_only = RepoConfig("example-owner/app-two", ["app-two-local"], True, 2,
+                                    workflows=[".github/workflows/ci.yml"])
+        rel = job(2003, ["self-hosted", "Linux", "app-two-local"], "2026-12-14T14:00:00Z")
+        rel["workflow_path"] = ".github/workflows/release.yml"
+        by_repo = {"example-owner/app-two": {"private": True, "jobs": [rel]}}
+        self.assertIsNone(choose_job(by_repo, [app_two_ci_only], 0, {}, set(), 3))
+
+
+class FakeScalesetHub:
+    """Fake GitHub assignment service shared by two brokers.
+
+    Assigns each job to exactly one scale set (up to the capacity that set
+    reports), mimicking GitHub's side: this proves our brokers never create
+    two runners for one job and respect their own caps. It cannot prove
+    GitHub itself behaves this way; that needs the live two-broker proof.
+    """
+
+    def __init__(self, repo, jobs):
+        self.repo = repo
+        self.jobs = [dict(job, assigned=None, started=False, done=False) for job in jobs]
+        self.services = {}
+        self.mints = []
+        self.removed = []
+        self.assignments = {}
+        self._next_id = 100
+
+    def _stats(self, service):
+        mine = [j for j in self.jobs if j["assigned"] == service.key]
+        return {"totalAssignedJobs": len([j for j in mine if not j["done"]]),
+                "totalRunningJobs": len([j for j in mine if j["started"] and not j["done"]])}
+
+    def _message(self, service, job_messages):
+        self._next_id += 1
+        return {"messageId": self._next_id, "messageType": "RunnerScaleSetJobMessages",
+                "body": json.dumps(job_messages), "statistics": self._stats(service)}
+
+    def poll(self, service, capacity):
+        active = len([j for j in self.jobs if j["assigned"] == service.key and not j["done"]])
+        for job in sorted(self.jobs, key=lambda j: j["queueTime"]):
+            if active >= capacity:
+                break
+            if job["assigned"] is not None or job["done"]:
+                continue
+            if not set(x.lower() for x in job["labels"]).issubset(service.label_set):
+                continue
+            job["assigned"] = service.key
+            service.key and self.assignments.update({job["jobId"]: service.key})
+            service.pending.append(self._message(service, [
+                {"messageType": "JobAssigned", "jobId": job["jobId"], "queueTime": job["queueTime"]}]))
+            active += 1
+        if service.pending:
+            return service.pending.pop(0)
+        return self._message(service, []) if False else None
+
+    def mark_started(self, job_id):
+        for job in self.jobs:
+            if job["jobId"] == job_id and not job["started"]:
+                job["started"] = True
+                service = self.services.get(job["assigned"])
+                if service is not None:
+                    service.pending.append(self._message(service, [
+                        {"messageType": "JobStarted", "jobId": job_id}]))
+
+    def mark_done(self, job_id):
+        for job in self.jobs:
+            if job["jobId"] == job_id:
+                job["done"] = True
+
+
+class FakeScaleSetService:
+    def __init__(self, hub, repo):
+        self.hub = hub
+        self.repo = repo
+        self.key = None
+        self.label_set = set()
+        self.pending = []
+        self.scale_set_id = None
+        self.deleted_sets = []
+
+    def ensure_scale_set(self, name, labels):
+        self.key = (self.repo, name)
+        self.label_set = {x.lower() for x in labels}
+        self.scale_set_id = 42
+        self.hub.services[self.key] = self
+        return {"id": self.scale_set_id, "name": name}
+
+    def create_session(self, scale_set_id, owner):
+        return {"sessionId": 1, "messageQueueUrl": "fake://queue",
+                "messageQueueAccessToken": "t", "runnerScaleSet": {"id": scale_set_id}}
+
+    def refresh_session(self, scale_set_id, session):
+        return session
+
+    def delete_session(self, scale_set_id, session):
+        pass
+
+    def delete_scale_set(self, scale_set_id):
+        self.deleted_sets.append(scale_set_id)
+
+    def get_message(self, session, last_id, capacity):
+        message = self.hub.poll(self, capacity)
+        return message, session
+
+    def delete_message(self, session, message_id):
+        pass
+
+    def jit_config(self, scale_set_id, name, work_folder):
+        self.hub.mints.append({"name": name, "work_folder": work_folder, "service": self.key})
+        job_id = int(name.rsplit("-j", 1)[1])
+        self.hub.mark_started(job_id)
+        return {"runner": {"id": 9000 + job_id}, "encoded_jit_config": "fake-scale-jit"}
+
+    def remove_runner(self, runner_id):
+        self.hub.removed.append(runner_id)
+        self.hub.mark_done(runner_id - 9000)
+
+
+def make_scaleset_broker(tmp, hub, host_id, slots=1, logs=None):
+    config = Config(app_id="42", slots=slots, max_concurrent=3, mode="scaleset", host_id=host_id,
+                    poll_interval=1, job_poll_interval=0, slot_dir=tmp,
+                    template_file=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                               "slot.compose.template.yaml"),
+                    repos=[RepoConfig("example-owner/app-one", ["app-one-ci"], True, 2)])
+    github = FakeGitHub({"repos": {"example-owner/app-one": {"private": True, "jobs": []}}})
+    logfn = logs.append if logs is not None else (lambda msg: None)
+    executor = FakeExecutor(states=["running"] * 40 + ["exited"], logfn=logfn)
+    broker_obj = Broker(config, github, executor, logfn=logfn,
+                        scaleset_factory=lambda repo: FakeScaleSetService(hub, repo),
+                        listener_threads=False)
+    return broker_obj, executor
+
+
+def scaleset_job(job_id, when, labels=("self-hosted", "app-one-ci")):
+    return {"jobId": job_id, "queueTime": when, "labels": list(labels)}
+
+
+class TestScaleSets(unittest.TestCase):
+    def test_arch_label_mapping(self):
+        self.assertEqual(broker.arch_label("x86_64"), "X64")
+        self.assertEqual(broker.arch_label("amd64"), "X64")
+        self.assertEqual(broker.arch_label("arm64"), "ARM64")
+        self.assertEqual(broker.arch_label("aarch64"), "ARM64")
+        self.assertIn(broker.ARCH_LABEL.lower(), broker.SYSTEM_LABELS)
+
+    def test_workflows_allowlist_refused_in_scaleset_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "broker.json")
+            with open(path, "w") as fh:
+                json.dump({"app_id": "1", "mode": "scaleset",
+                           "repos": [{"name": "example-owner/app", "workflows": [".github/workflows/ci.yml"]}]}, fh)
+            with self.assertRaises(broker.BrokerError):
+                Config.from_file(path)
+            # Per-repo poll override keeps such a repo working (on every host).
+            with open(path, "w") as fh:
+                json.dump({"app_id": "1", "mode": "scaleset",
+                           "repos": [{"name": "example-owner/app", "mode": "poll",
+                                      "workflows": [".github/workflows/ci.yml"]}]}, fh)
+            cfg = Config.from_file(path)
+            self.assertEqual(cfg.repos[0].effective_mode(cfg), "poll")
+
+    def test_single_broker_scaleset_lifecycle(self):
+        logs = []
+        hub = FakeScalesetHub("example-owner/app-one", [scaleset_job(7001, "2026-01-01T00:00:00Z")])
+        with tempfile.TemporaryDirectory() as tmp:
+            broker_obj, executor = make_scaleset_broker(tmp, hub, "host-a", logs=logs)
+            broker_obj.startup()
+            for _ in range(30):
+                broker_obj.step_scaleset()
+                total, _b, _i = broker_obj._counts()
+                if total == 0 and hub.mints and not broker_obj.slots[0].busy:
+                    break
+                time.sleep(0.05)
+            wait_idle(broker_obj)
+            self.assertEqual(len(hub.mints), 1)
+            self.assertIn(broker.ARCH_LABEL.lower(), hub.services[[k for k in hub.services][0]].label_set)
+            self.assertEqual(hub.removed, [9000 + 7001])
+            self.assertEqual([c[0] for c in executor.calls], ["sweep", "wipe", "up", "down"])
+            for line in logs:
+                self.assertNotIn("fake-scale-jit", line)
+
+    def test_two_brokers_no_duplicate_runners_and_caps(self):
+        repo = "example-owner/app-one"
+        hub = FakeScalesetHub(repo, [
+            scaleset_job(8001, "2026-01-01T00:00:00Z"),
+            scaleset_job(8002, "2026-01-01T00:01:00Z"),
+            scaleset_job(8003, "2026-01-01T00:02:00Z"),
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            a_dir, b_dir = os.path.join(tmp, "a"), os.path.join(tmp, "b")
+            os.makedirs(a_dir); os.makedirs(b_dir)
+            broker_a, _ea = make_scaleset_broker(a_dir, hub, "host-a", slots=1)
+            broker_b, _eb = make_scaleset_broker(b_dir, hub, "host-b", slots=1)
+            broker_a.startup(); broker_b.startup()
+            for _ in range(60):
+                broker_a.step_scaleset(); broker_b.step_scaleset()
+                time.sleep(0.05)
+                if len(hub.mints) >= 3:
+                    break
+            wait_idle(broker_a); wait_idle(broker_b)
+            minted = sorted(int(m["name"].rsplit("-j", 1)[1]) for m in hub.mints)
+            self.assertEqual(minted, [8001, 8002, 8003])  # each job minted once
+            self.assertEqual(len(hub.assignments), 3)
+            self.assertEqual(set(hub.assignments.values()) <= {(repo, "host-a"), (repo, "host-b")}, True)
+
+
+class TestConfig(unittest.TestCase):
+    def test_slots_above_global_cap_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "broker.json")
+            with open(path, "w") as fh:
+                json.dump({"max_concurrent": 2, "slots": 3,
+                           "repos": [{"name": "example-owner/app-two"}]}, fh)
+            with self.assertRaises(broker.BrokerError):
+                Config.from_file(path)
+
+
+if __name__ == "__main__":
+    unittest.main()

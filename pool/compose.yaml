@@ -1,0 +1,122 @@
+# Persistent-mode runner pool (optional alternative to the broker's JIT slots): three CI
+# runners (label pool-ci) and one release runner (pool-release), from the image in this folder. Each runner has its
+# own Docker sidecar and shares its network, so a job's service containers answer on 127.0.0.1 and
+# two jobs never share a daemon, a port or a container. Caps: every CI pair 4 CPUs / 6 GB for
+# the runner plus 1 CPU / 1 GB for its sidecar; the release pair is smaller (2 CPUs / 2.5 GB).
+# Size your Docker VM for the pairs you actually start (~7 GB RAM per CI pair), e.g.
+#   docker compose up -d runner-ci-1 runner-release
+name: ci-runner-pool-persistent
+
+x-docker: &docker
+  image: docker:28-dind@sha256:2a232a42256f70d78e3cc5d2b5d6b3276710a0de0596c145f627ecfae90282ac
+  privileged: true
+  # The default bridge avoids allocating a project network from the host's address pools.
+  network_mode: bridge
+  restart: unless-stopped
+  cpus: 1
+  mem_limit: 1g
+  healthcheck:
+    test: ['CMD', 'docker', '--host=unix:///var/run/pool-docker/docker.sock', 'info']
+    interval: 10s
+    timeout: 5s
+    retries: 6
+  # The socket's group is the runner user's (uid/gid 1001).
+  command: ['--host=unix:///var/run/pool-docker/docker.sock', '--group=1001']
+
+x-runner: &runner
+  image: ci-runner-pool-runner:local
+  build:
+    context: .
+  init: true
+  restart: unless-stopped
+  cpus: 4
+  mem_limit: 6g
+  # Chromium needs more shared memory than Docker's 64 MB default.
+  shm_size: 1g
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
+services:
+  docker-ci-1:
+    <<: *docker
+    container_name: pool-ci-1-docker
+    volumes: [docker-ci-1:/var/lib/docker, socket-ci-1:/var/run/pool-docker, tmp-ci-1:/tmp]
+  runner-ci-1:
+    <<: *runner
+    container_name: pool-ci-1-runner
+    network_mode: service:docker-ci-1
+    depends_on: {docker-ci-1: {condition: service_healthy, restart: true}}
+    environment: &ci-env
+      RUNNER_TOKEN: ${RUNNER_TOKEN:-}
+      RUNNER_NAME: pool-ci-1
+      RUNNER_LABELS: pool-ci
+      DOCKER_HOST: unix:///var/run/pool-docker/docker.sock
+    volumes: [state-ci-1:/srv/runner, socket-ci-1:/var/run/pool-docker, tmp-ci-1:/tmp]
+
+  docker-ci-2:
+    <<: *docker
+    container_name: pool-ci-2-docker
+    volumes: [docker-ci-2:/var/lib/docker, socket-ci-2:/var/run/pool-docker, tmp-ci-2:/tmp]
+  runner-ci-2:
+    <<: *runner
+    container_name: pool-ci-2-runner
+    network_mode: service:docker-ci-2
+    depends_on: {docker-ci-2: {condition: service_healthy, restart: true}}
+    environment:
+      <<: *ci-env
+      RUNNER_NAME: pool-ci-2
+    volumes: [state-ci-2:/srv/runner, socket-ci-2:/var/run/pool-docker, tmp-ci-2:/tmp]
+
+  docker-ci-3:
+    <<: *docker
+    container_name: pool-ci-3-docker
+    volumes: [docker-ci-3:/var/lib/docker, socket-ci-3:/var/run/pool-docker, tmp-ci-3:/tmp]
+  runner-ci-3:
+    <<: *runner
+    container_name: pool-ci-3-runner
+    network_mode: service:docker-ci-3
+    depends_on: {docker-ci-3: {condition: service_healthy, restart: true}}
+    environment:
+      <<: *ci-env
+      RUNNER_NAME: pool-ci-3
+    volumes: [state-ci-3:/srv/runner, socket-ci-3:/var/run/pool-docker, tmp-ci-3:/tmp]
+
+  # Releases and production dispatch only: release workflows may need a Postgres service container,
+  # so this runner has a (smaller) sidecar too.
+  docker-release:
+    <<: *docker
+    container_name: pool-release-1-docker
+    mem_limit: 768m
+    volumes: [docker-release:/var/lib/docker, socket-release:/var/run/pool-docker, tmp-release:/tmp]
+  runner-release:
+    <<: *runner
+    container_name: pool-release-1-runner
+    cpus: 2
+    mem_limit: 2.5g
+    network_mode: service:docker-release
+    depends_on: {docker-release: {condition: service_healthy, restart: true}}
+    environment:
+      <<: *ci-env
+      RUNNER_NAME: pool-release-1
+      RUNNER_LABELS: pool-release
+    volumes: [state-release:/srv/runner, socket-release:/var/run/pool-docker, tmp-release:/tmp]
+
+volumes:
+  docker-ci-1:
+  socket-ci-1:
+  state-ci-1:
+  tmp-ci-1:
+  docker-ci-2:
+  socket-ci-2:
+  state-ci-2:
+  tmp-ci-2:
+  docker-ci-3:
+  socket-ci-3:
+  state-ci-3:
+  tmp-ci-3:
+  docker-release:
+  socket-release:
+  state-release:
+  tmp-release:
