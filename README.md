@@ -250,6 +250,12 @@ examples/   host integration examples (launchd LaunchAgent for macOS)
   deregistering) if you want a repo pool-only.
 - One broker serves one GitHub account's installations as configured; the
   App installation must cover every served repo.
+- A repo whose single label must keep some workflows off the pool (for
+  example a label shared by CI, production, and release where only CI may
+  use the pool) stays in poll mode and is served from one host only.
+  Running such a repo from two hosts needs its CI label split from the
+  production/release label — a deliberate workflow change in that repo,
+  left to its owner as a later decision.
 
 ## Prior art
 
