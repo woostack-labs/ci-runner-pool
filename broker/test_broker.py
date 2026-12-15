@@ -307,6 +307,119 @@ class TestAssignmentLifecycle(unittest.TestCase):
             self.assertEqual(github.jit_calls, [])
 
 
+class BusyScriptGitHub(FakeGitHub):
+    """Runner stays busy on GitHub (with some other job) for N runner polls."""
+
+    def __init__(self, fixture, busy_until=25, adopted_id=555):
+        super().__init__(fixture)
+        self.busy_until = busy_until
+        self.adopted_id = adopted_id  # None = our runner holds no job at all
+        self.status_calls = 0
+        self.runner_calls = 0
+
+    def _ours(self):
+        return self.jit_calls[-1]["name"] if self.jit_calls else None
+
+    def runners(self, repo):
+        self.runner_calls += 1
+        ours = self._ours()
+        if ours is None:
+            return []
+        busy = self.runner_calls <= self.busy_until
+        return [{"id": 7, "name": ours, "status": "online" if busy else "offline", "busy": busy}]
+
+    def in_progress_jobs(self, repo):
+        ours = self._ours()
+        if ours is None or self.adopted_id is None:
+            return []
+        return [{"id": self.adopted_id, "runner_name": ours, "status": "in_progress"}]
+
+    def job_status(self, repo, job_id):
+        self.status_calls += 1
+        ours = self._ours()
+        if self.adopted_id is not None and job_id == self.adopted_id:
+            done = self.runner_calls > self.busy_until
+            return {"status": "completed" if done else "in_progress",
+                    "runner_name": ours or "", "started_at": "2026-01-01T00:00:00Z"}
+        if self.status_calls == 1 or self.adopted_id is None:
+            return {"status": "queued", "runner_name": "", "started_at": None}
+        return {"status": "in_progress", "runner_name": "old-persistent-runner",
+                "started_at": "2026-01-01T00:00:00Z"}
+
+
+class RecordingExecutor(FakeExecutor):
+    def __init__(self, github, **kw):
+        super().__init__(**kw)
+        self.github = github
+        self.down_runner_calls = []
+
+    def down_pair(self, slot):
+        self.down_runner_calls.append(self.github.runner_calls)
+        super().down_pair(slot)
+
+
+def make_busy_broker(tmp, github, logs):
+    config = Config(app_id="42", slots=2, max_concurrent=3, poll_interval=1,
+                    job_poll_interval=0, idle_timeout=0, slot_dir=tmp,
+                    template_file=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                               "slot.compose.template.yaml"),
+                    repos=[RepoConfig("example-owner/app-one", ["app-one-ci"], True, 2)])
+    executor = RecordingExecutor(github, states=["running"] * 5000, logfn=logs.append)
+    return Broker(config, github, executor, logfn=logs.append), executor
+
+
+class TestBusyGuard(unittest.TestCase):
+    """A runner GitHub reports busy must never be torn down mid-job.
+
+    Incident regression shapes: the runner took a different (older) job
+    than the tracked one; the old code tore it down on idle-timeout /
+    lost-race while it was executing that other job."""
+
+    def test_runner_busy_with_other_job_never_torn_down_early(self):
+        logs = []
+        jobs = [job(1001, ["self-hosted", "app-one-ci"], "2026-01-01T00:00:00Z")]
+        github = BusyScriptGitHub(fixture_with(jobs), busy_until=25)
+        with tempfile.TemporaryDirectory() as tmp:
+            broker_obj, executor = make_busy_broker(tmp, github, logs)
+            broker_obj.startup()
+            self.assertTrue(broker_obj.poll_once())
+            wait_idle(broker_obj)
+            self.assertTrue(any("took a different job" in ln for ln in logs))
+            self.assertTrue(any("done (finished)" in ln for ln in logs))
+            self.assertEqual(len(executor.down_runner_calls), 1)
+            self.assertGreater(executor.down_runner_calls[0], github.busy_until)
+
+    def test_idle_timeout_waits_until_runner_not_busy(self):
+        logs = []
+        jobs = [job(1001, ["self-hosted", "app-one-ci"], "2026-01-01T00:00:00Z")]
+        github = BusyScriptGitHub(fixture_with(jobs), busy_until=25, adopted_id=None)
+        with tempfile.TemporaryDirectory() as tmp:
+            broker_obj, executor = make_busy_broker(tmp, github, logs)
+            broker_obj.startup()
+            self.assertTrue(broker_obj.poll_once())
+            wait_idle(broker_obj)
+            self.assertTrue(any("done (idle-timeout)" in ln for ln in logs))
+            self.assertEqual(len(executor.down_runner_calls), 1)
+            self.assertGreater(executor.down_runner_calls[0], github.busy_until)
+
+    def test_startup_sweep_skips_busy_slot_and_reaps_later(self):
+        jobs = [job(1001, ["self-hosted", "app-one-ci"], "2026-01-01T00:00:00Z")]
+        with tempfile.TemporaryDirectory() as tmp:
+            broker_obj, github, executor = make_broker(tmp, fixture_with(jobs))
+            github.runners_by_repo = {"example-owner/app-one": [
+                {"id": 3, "name": "jitpool-s1-app-one-123-j999", "status": "online", "busy": True}]}
+            broker_obj.startup()
+            kinds = [c[0] for c in executor.calls]
+            self.assertEqual(kinds.count("sweep"), 1)  # only the free slot swept
+            self.assertTrue(broker_obj.slots[0].external)
+            self.assertTrue(broker_obj.slots[0].busy)
+            github.runners_by_repo = {}
+            broker_obj._reap_external_slots()
+            self.assertFalse(broker_obj.slots[0].external)
+            self.assertFalse(broker_obj.slots[0].busy)
+            self.assertIn("down", [c[0] for c in executor.calls])
+
+
 class TestWorkflowRestriction(unittest.TestCase):
     def test_same_label_excluded_workflow_skipped(self):
         # app-two production/release/CI all carry app-two-local; the broker is
@@ -385,6 +498,14 @@ class FakeScalesetHub:
                     service.pending.append(self._message(service, [
                         {"messageType": "JobStarted", "jobId": job_id}]))
 
+    def mark_canceled(self, job_id):
+        for job in self.jobs:
+            if job["jobId"] == job_id:
+                service = self.services.get(job["assigned"])
+                if service is not None:
+                    service.pending.append(self._message(service, [
+                        {"messageType": "JobCompleted", "jobId": job_id, "result": "Canceled"}]))
+
     def mark_done(self, job_id):
         for job in self.jobs:
             if job["jobId"] == job_id:
@@ -439,19 +560,47 @@ class FakeScaleSetService:
         self.hub.mark_done(runner_id - 9000)
 
 
-def make_scaleset_broker(tmp, hub, host_id, slots=1, logs=None):
+def make_scaleset_broker(tmp, hub, host_id, slots=1, logs=None, github=None,
+                         service_cls=None, executor=None):
     config = Config(app_id="42", slots=slots, max_concurrent=3, mode="scaleset", host_id=host_id,
                     poll_interval=1, job_poll_interval=0, slot_dir=tmp,
                     template_file=os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                "slot.compose.template.yaml"),
                     repos=[RepoConfig("example-owner/app-one", ["app-one-ci"], True, 2)])
-    github = FakeGitHub({"repos": {"example-owner/app-one": {"private": True, "jobs": []}}})
+    if github is None:
+        github = FakeGitHub({"repos": {"example-owner/app-one": {"private": True, "jobs": []}}})
     logfn = logs.append if logs is not None else (lambda msg: None)
-    executor = FakeExecutor(states=["running"] * 40 + ["exited"], logfn=logfn)
+    if executor is None:
+        executor = FakeExecutor(states=["running"] * 40 + ["exited"], logfn=logfn)
     broker_obj = Broker(config, github, executor, logfn=logfn,
-                        scaleset_factory=lambda repo: FakeScaleSetService(hub, repo),
+                        scaleset_factory=lambda repo: (service_cls or FakeScaleSetService)(hub, repo),
                         listener_threads=False)
     return broker_obj, executor
+
+
+class NoStartScaleSetService(FakeScaleSetService):
+    """Mints JIT configs without marking the job started (lost-assignment rig)."""
+
+    def jit_config(self, scale_set_id, name, work_folder):
+        self.hub.mints.append({"name": name, "work_folder": work_folder, "service": self.key})
+        job_id = int(name.rsplit("-j", 1)[1])
+        return {"runner": {"id": 9000 + job_id}, "encoded_jit_config": "fake-scale-jit"}
+
+
+class ScalesetBusyGitHub(FakeGitHub):
+    def __init__(self, hub, busy_until=25):
+        super().__init__({"repos": {"example-owner/app-one": {"private": True, "jobs": []}}})
+        self.hub = hub
+        self.busy_until = busy_until
+        self.runner_calls = 0
+
+    def runners(self, repo):
+        self.runner_calls += 1
+        if not self.hub.mints:
+            return []
+        busy = self.runner_calls <= self.busy_until
+        return [{"id": 7, "name": self.hub.mints[-1]["name"],
+                 "status": "online" if busy else "offline", "busy": busy}]
 
 
 def scaleset_job(job_id, when, labels=("self-hosted", "app-one-ci")):
@@ -501,6 +650,24 @@ class TestScaleSets(unittest.TestCase):
             self.assertEqual([c[0] for c in executor.calls], ["sweep", "wipe", "up", "down"])
             for line in logs:
                 self.assertNotIn("fake-scale-jit", line)
+
+    def test_scaleset_lost_assignment_still_busy_not_torn_down(self):
+        logs = []
+        hub = FakeScalesetHub("example-owner/app-one", [scaleset_job(7001, "2026-01-01T00:00:00Z")])
+        github = ScalesetBusyGitHub(hub, busy_until=25)
+        with tempfile.TemporaryDirectory() as tmp:
+            executor = RecordingExecutor(github, states=["running"] * 5000, logfn=logs.append)
+            broker_obj, _e = make_scaleset_broker(tmp, hub, "host-a", logs=logs, github=github,
+                                                  service_cls=NoStartScaleSetService, executor=executor)
+            broker_obj.startup()
+            broker_obj.step_scaleset()  # assignment arrives, runner starts (never marked started)
+            hub.mark_canceled(7001)     # GitHub takes the assignment back...
+            broker_obj.step_scaleset()  # ...listener records it lost; runner still busy
+            wait_idle(broker_obj)
+            self.assertTrue(any("took a different job" in ln for ln in logs))
+            self.assertTrue(any("done (lost-race)" in ln for ln in logs))
+            self.assertEqual(len(executor.down_runner_calls), 1)
+            self.assertGreater(executor.down_runner_calls[0], github.busy_until)
 
     def test_two_brokers_no_duplicate_runners_and_caps(self):
         repo = "example-owner/app-one"

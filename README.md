@@ -88,10 +88,23 @@ repo and picks the oldest eligible one (label subset of the repo's labels,
 repo not public, workflow allowlist if configured, per-repo and global caps
 not reached, not already in flight here). Before starting, it re-checks the
 job: if another runner (for example an older persistent runner on the same
-repo) already took it, the broker backs off without starting anything. If
-another runner takes the job while ours starts, the broker tears the slot
-pair down immediately (`lost-race`). The cost of losing is a workplace wipe
-and a container start, not correctness.
+repo) already took it, the broker backs off without starting anything.
+
+One GitHub behavior shapes everything below: **a JIT runner, once started,
+takes the oldest queued job its labels match — which may be a different job
+than the one the broker minted it for.** Jobs that share a label are
+indistinguishable to GitHub, and a workflow allowlist only filters which
+jobs the broker *requests*; it cannot control which job a started runner
+picks up. The broker therefore never tears a slot pair down while GitHub
+reports its runner busy, whichever job the runner took: it adopts and
+monitors that job instead, and tears down only when the runner container
+exits on its own, when the tracked job completes, or when GitHub confirms
+the runner is idle/offline past the idle timeout. (An earlier version tore
+a runner down on idle-timeout while it was executing a different, older
+same-label job; that interrupted a production release and motivated this
+guard.) Consequently, the only safe way to keep specific workflows off
+the pool is **label separation**: give those workflows a label the pool's
+runners do not carry.
 
 ### Scale-set mode
 
@@ -116,7 +129,9 @@ Consequences worth knowing:
   self-hosted job; that is why hosts must not sleep while serving.
 - On startup the broker deletes offline runners carrying its own prefix
   (leftovers of a crashed broker), recreates its scale set if a stale
-  session blocks it, and deletes its scale sets on clean shutdown.
+  session blocks it, and deletes its scale sets on clean shutdown. Slot
+  pairs whose runner GitHub still reports busy are never swept at startup;
+  the slot is released only after GitHub shows that runner idle.
 
 > **Public Preview risk.** GitHub's scale-set client library
 > (`actions/scaleset`) describes runner scale sets as Public Preview: the
@@ -144,13 +159,17 @@ duplicate a scale-set host's assignment. Choose the mode per repo (global
 
 One deliberate limitation falls out of label-based assignment: a
 **workflow-path allowlist** (`workflows` in `broker.json`, poll mode only)
-cannot be enforced for a scale set, because GitHub assigns by label and one
-label may serve several workflows (CI, production, release). If a label
-must keep some workflows off the pool, keep that repo in poll mode on every
-host (accepting the poll-mode race), or split the label by workflow class
-in the repo's `runs-on` (for example a `-ci` label only CI jobs carry) and
-serve it in scale-set mode. The broker refuses to start in scale-set mode
-for a repo with an allowlist, with an error saying so.
+is only a selection filter, never a safety boundary. It cannot be
+enforced for a scale set, and in poll mode it cannot stop a started
+runner from picking up a different queued job carrying the same label
+(for example an older production/release job sharing the CI label) —
+the busy-guard above ensures such a runner is left to finish that job,
+but the pool will still have executed it. If a label must keep some
+workflows off the pool, the only safe rule is **label separation**: split
+the label by workflow class in the repo's `runs-on` (for example a `-ci`
+label only CI jobs carry, and a different label only the persistent
+production runner carries). The broker refuses to start in scale-set
+mode for a repo with an allowlist, with an error saying so.
 
 ## Architecture routing
 
@@ -202,9 +221,12 @@ x86_64 host should not be given workflows that require ARM64-only tooling.
   in memory only, for about an hour / 16 minutes respectively.
 - JIT runners are repository-scoped and single-job; they auto-deregister.
   The broker additionally removes its scale-set runners at teardown.
-- The broker refuses to serve public repositories, checks ownership again
-  immediately before starting (poll mode), and wipes each slot's workspaces
-  (except the `_tool` cache) plus empties the DinD daemon between jobs.
+- The broker refuses to serve public repositories, re-checks job ownership
+  immediately before starting (poll mode), and — critically — never stops,
+  replaces, or wipes a slot while GitHub reports its runner busy, whichever
+  job that runner took (see "Poll mode" above). It wipes each slot's
+  workspaces (except the `_tool` cache) plus empties the DinD daemon
+  between jobs.
 - Slot pairs run `no-new-privileges` with all capabilities dropped (the
   privileged DinD sidecar is the job's own namespace, not host access).
 - The broker container mounts the host Docker socket, which is
@@ -243,7 +265,9 @@ examples/   host integration examples (launchd LaunchAgent for macOS)
 ## Known limitations
 
 - Scale sets are Public Preview (see above); poll mode is the fallback.
-- Workflow-path allowlists are poll-mode only (see above).
+- Workflow-path allowlists are poll-mode only and are a selection filter,
+  not a safety boundary (see above): label separation is the only safe way
+  to keep workflows off the pool.
 - In poll mode, a still-registered persistent runner can win jobs from the
   pool when idle (it starts in ~1–3 s; the broker polls every ~20 s plus
   slot startup). Stop the persistent runner's container (without
@@ -252,10 +276,13 @@ examples/   host integration examples (launchd LaunchAgent for macOS)
   App installation must cover every served repo.
 - A repo whose single label must keep some workflows off the pool (for
   example a label shared by CI, production, and release where only CI may
-  use the pool) stays in poll mode and is served from one host only.
-  Running such a repo from two hosts needs its CI label split from the
-  production/release label — a deliberate workflow change in that repo,
-  left to its owner as a later decision.
+  use the pool) stays out of scale-set mode and is served from one host
+  only until its CI label is split from the production/release label — a
+  deliberate workflow change in that repo, left to its owner as a later
+  decision. Even in poll mode the allowlist is only a selection filter:
+  a pool runner may pick up a same-label production job (the busy-guard
+  then leaves it to finish), so label separation is also the only way to
+  keep production strictly off the pool.
 
 ## Prior art
 

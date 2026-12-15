@@ -68,7 +68,7 @@ Start from `broker.example.json`:
 | `idle_timeout` | Seconds a started runner may go without its job before teardown (poll mode: lost race; scale-set: reassignment comes from GitHub at ~5 min). |
 | `job_poll_interval` | Seconds between job-status checks for a running assignment. |
 | `runner_image` | Runner image tag the slots use (informational mirror of the slot template's image; keep them equal). |
-| `repos[]` | Per repo: `name` (`owner/repo`), `labels` (the repo's custom `runs-on` labels), `enabled`, `max_concurrent` (**per host** — partition global bounds across hosts; see top-level README), optional `mode` override, optional `workflows` path allowlist. |
+| `repos[]` | Per repo: `name` (`owner/repo`), `labels` (the repo's custom `runs-on` labels), `enabled`, `max_concurrent` (**per host** — partition global bounds across hosts; see top-level README), optional `mode` override, optional `workflows` path allowlist (poll mode only; a selection filter, **not** a safety boundary — see "Mode changes" below). |
 
 Labels reminder: a job is eligible only if every label in its `runs-on` is
 in the pool's advertised set (`self-hosted`, `Linux`, this host's `X64` or
@@ -108,7 +108,12 @@ Unit tests: `python3 -m unittest test_broker`.
   (mixed modes can duplicate assignments).
 - A repo with a `workflows` allowlist cannot use scale-set mode (the
   broker refuses to start and says why). Keep it in poll mode on all hosts
-  or split its labels by workflow class.
+  or split its labels by workflow class. Remember the allowlist is only a
+  selection filter even in poll mode: a started JIT runner takes the
+  oldest queued same-label job, which may be a non-allowlisted workflow.
+  The broker's busy-guard leaves such a runner to finish that job instead
+  of tearing it down, but only label separation keeps workflows off the
+  pool for certain.
 
 ## Security notes
 
@@ -123,6 +128,13 @@ Unit tests: `python3 -m unittest test_broker`.
 - Between jobs the broker wipes workspaces (keeping the `_tool` cache) and
   the image's job-started hook empties the sidecar daemon, so no job sees
   another job's files, containers, or ports.
+- The broker never stops, replaces, or wipes a slot while GitHub reports
+  its runner busy — whichever job that runner took. Teardown happens only
+  after the runner exits on its own, when its job completes, or when
+  GitHub shows the runner idle/offline past `idle_timeout`. Startup sweeps
+  likewise skip slots with a still-busy runner and release them later.
+  Restart/cutover scripts must check GitHub runner busy state, not just
+  container names.
 - Serve only private repos you own, never fork PRs, never
   `pull_request_target`.
 
@@ -138,9 +150,13 @@ Unit tests: `python3 -m unittest test_broker`.
 - **A job queues forever on an ARM64-only pool** — its `runs-on` probably
   pins `X64` (see the architecture table in the top-level README). Add an
   x64 host or remove the pin in that repo's workflow.
-- **`lost-race` in the log (poll mode)** — another runner took the job
-  first; normal when persistent runners share the repo. Stop the
+- **`lost-race` in the log (poll mode)** — the tracked job was taken by
+  another runner and ours was confirmed not busy, so the slot was torn
+  down; normal when persistent runners share the repo. Stop the
   persistent runner (without deregistering) to make the repo pool-only.
+  A `took a different job` log line means our runner picked up a different
+  same-label job; the broker monitors it to completion instead of tearing
+  it down.
 - **Runner shows offline for minutes after a stop (persistent image)** —
   the entrypoint sends SIGTERM to the listener so it closes its session;
   see `pool/entrypoint.sh`.

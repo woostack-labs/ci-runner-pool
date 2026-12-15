@@ -408,8 +408,32 @@ class GitHub:
                 "started_at": job.get("started_at")}
 
     def runners(self, repo):
-        result = self.request("GET", f"/repos/{repo}/actions/runners?per_page=100")
-        return result.get("runners", []) if isinstance(result, dict) else []
+        runners, page = [], 1
+        while page <= 5:
+            result = self.request("GET", f"/repos/{repo}/actions/runners?per_page=100&page={page}")
+            batch = result.get("runners", []) if isinstance(result, dict) else []
+            runners += batch
+            if len(batch) < 100:
+                break
+            page += 1
+        return runners
+
+    def in_progress_jobs(self, repo):
+        """In-progress jobs of repo: [{id, name, runner_name, status}]."""
+        jobs, seen_runs = [], set()
+        runs = self.request("GET", f"/repos/{repo}/actions/runs?status=in_progress&per_page=100", cache=True)
+        for run in runs.get("workflow_runs", []):
+            if run["id"] in seen_runs:
+                continue
+            seen_runs.add(run["id"])
+            listing = self.request(
+                "GET", f"/repos/{repo}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100", cache=True)
+            for job in listing.get("jobs", []):
+                if job.get("status") == "in_progress":
+                    jobs.append({"id": job["id"], "name": job.get("name", ""),
+                                 "runner_name": job.get("runner_name") or "",
+                                 "status": job.get("status", "")})
+        return jobs
 
     def delete_runner(self, repo, runner_id):
         try:
@@ -668,6 +692,7 @@ class Slot:
     compose_file: str = ""
     override_file: str = ""
     busy: bool = False
+    external: bool = False  # a previous broker's runner is still busy on GitHub; do not touch this slot
 
     @property
     def runner_container(self):
@@ -959,6 +984,7 @@ class Broker:
 
     def _schedule_scaleset(self):
         """Start runners for scale-set jobs GitHub assigned to this host."""
+        self._reap_external_slots()
         started = 0
         while True:
             slot = self._free_slot()
@@ -1016,6 +1042,7 @@ class Broker:
 
     def poll_once(self):
         """Start at most one poll-mode assignment (oldest eligible job)."""
+        self._reap_external_slots()
         slot = self._free_slot()
         if slot is None:
             return False
@@ -1038,6 +1065,63 @@ class Broker:
         repo_cfg, job = chosen
         return self._launch(slot, repo_cfg, job)
 
+    def _runner_record(self, repo_cfg, runner_name):
+        """GitHub's runner record for runner_name in this repo, or None."""
+        for record in self.github.runners(repo_cfg.name):
+            if record.get("name") == runner_name:
+                return record
+        return None
+
+    def _adopted_job(self, repo_cfg, runner_name):
+        """Id of the in-progress job our runner actually took, if any.
+
+        A JIT runner takes the oldest queued job its labels match, which is
+        not necessarily the job this broker minted it for (jobs of one repo
+        sharing a label are indistinguishable to GitHub)."""
+        for job in self.github.in_progress_jobs(repo_cfg.name):
+            if job.get("runner_name") == runner_name:
+                return job["id"]
+        return None
+
+    def _slot_busy_runner(self, slot):
+        """Name of a still-busy runner belonging to this slot, or None.
+
+        Checks every configured repo (even currently disabled ones): a
+        runner from a previous broker incarnation may be mid-job there.
+        Raises on API failure so callers can stay conservative."""
+        prefixes = (f"jitpool-s{slot.index}-", f"jitpool-{self.config.host_id}-s{slot.index}-")
+        for repo_cfg in self.config.repos:
+            for record in self.github.runners(repo_cfg.name):
+                name = record.get("name", "")
+                if record.get("busy") and name.startswith(prefixes):
+                    return name
+        return None
+
+    def _reap_external_slots(self):
+        """Release slots whose previous-incarnation runner is no longer busy."""
+        for slot in self.slots:
+            if not getattr(slot, "external", False):
+                continue
+            with self._lock:
+                if any(s is slot for s, _n in self.in_flight.values()):
+                    continue
+            try:
+                busy_runner = self._slot_busy_runner(slot)
+            except Exception as err:
+                self.log(f"{slot.project}: cannot verify external runner state ({err}); leaving slot untouched")
+                continue
+            if busy_runner:
+                continue
+            try:
+                self.executor.down_pair(slot)
+            except Exception as err:
+                self.log(f"{slot.project}: could not stop released slot pair: {err}")
+                continue
+            slot.external = False
+            with self._lock:
+                slot.busy = False
+            self.log(f"{slot.project}: previous runner finished; slot released")
+
     def _write_override(self, slot, encoded_jitconfig):
         content = ('services:\n  runner:\n    command: ["--jitconfig", '
                    + json.dumps(encoded_jitconfig) + "]\n")
@@ -1050,6 +1134,7 @@ class Broker:
         outcome = "failed"
         runner_name = ""
         cleanup_id = None
+        pair_started = False  # only tear down a pair this assignment actually started
         try:
             if mint is None:
                 # Poll mode: re-check ownership, another runner may have it already.
@@ -1057,6 +1142,18 @@ class Broker:
                 if current["runner_name"] and current["status"] != "queued":
                     self.log(f"{repo_cfg.name}: job {job['id']} already taken by another runner; skipping")
                     return
+            # Never wipe/replace a slot whose previous runner GitHub still
+            # reports busy (e.g. left by a crashed or restarted broker).
+            try:
+                busy_runner = self._slot_busy_runner(slot)
+            except Exception as err:
+                self.log(f"{repo_cfg.name}: cannot verify slot {slot.project} runner state ({err}); skipping")
+                outcome = "slot-state-unknown"
+                return
+            if busy_runner:
+                self.log(f"{repo_cfg.name}: slot {slot.project} runner {busy_runner} still busy on GitHub; skipping")
+                outcome = "slot-externally-busy"
+                return
             short = repo_cfg.name.split("/", 1)[1][:20]
             runner_name = runner_name_override or f"jitpool-s{slot.index}-{short}-{int(time.time())}-j{job['id']}"[:64]
             if mint is not None:
@@ -1068,29 +1165,70 @@ class Broker:
             self.executor.wipe_workspaces(slot)
             self._write_override(slot, encoded)
             self.executor.up_pair(slot)
+            pair_started = True
             self.log(f"{repo_cfg.name}: started runner {runner_name} for job '{job.get('name', '')}' "
                      f"(slot {slot.project})")
+            # Teardown rule (learned from a production incident): once our
+            # runner might be executing ANY job, never tear the pair down on
+            # the say-so of the job we minted it for. A JIT runner takes the
+            # oldest queued same-label job, which may be a different job
+            # than the tracked one. Tear down only when the runner container
+            # exited on its own, when GitHub confirms our runner is not busy
+            # and holds no job, or when the tracked/adopted job completed.
             got_job = False
+            adopted_id = None
+            announced_adopt = False
+            last_busy_at = None
             while not self._stopping.is_set():
-                if poll_job is not None:
-                    started_flag, lost_flag = poll_job()
-                    if started_flag:
+                api_ok = True
+                busy = False
+                target_taken = False
+                lost_flag = False
+                try:
+                    if poll_job is not None:
+                        started_flag, lost_flag = poll_job()
+                        got_job = got_job or started_flag
+                    else:
+                        status = self.github.job_status(repo_cfg.name, job["id"])
+                        if status["runner_name"] == runner_name:
+                            got_job = True
+                        elif status["runner_name"] and status["status"] != "queued":
+                            target_taken = True
+                        if adopted_id is None:
+                            adopted_id = self._adopted_job(repo_cfg, runner_name)
+                        if adopted_id is not None:
+                            got_job = True
+                            if self.github.job_status(repo_cfg.name, adopted_id)["status"] == "completed":
+                                outcome = "finished"
+                                break
+                    record = self._runner_record(repo_cfg, runner_name)
+                    busy = bool(record and record.get("busy"))
+                    if busy:
                         got_job = True
-                    elif lost_flag:
-                        outcome = "lost-race"
-                        break
-                else:
-                    status = self.github.job_status(repo_cfg.name, job["id"])
-                    if status["runner_name"] == runner_name:
-                        got_job = True
-                    elif status["runner_name"] and status["status"] != "queued":
-                        outcome = "lost-race"
-                        break
+                        last_busy_at = time.monotonic()
+                except Exception as err:
+                    api_ok = False
+                    self.log(f"{repo_cfg.name}: runner {runner_name} status check failed (not tearing down): {err}")
                 state, _code = self.executor.runner_state(slot)
                 if state in ("exited", "dead", "missing"):
                     outcome = "finished" if got_job else "exited-no-job"
                     break
-                if not got_job and time.monotonic() - started_at > self.config.idle_timeout:
+                if busy or adopted_id is not None:
+                    if (target_taken or lost_flag) and not announced_adopt:
+                        self.log(f"{repo_cfg.name}: runner {runner_name} took a different job than "
+                                 f"{job['id']}; monitoring it instead of tearing down")
+                        announced_adopt = True
+                    got_job = True
+                elif (target_taken or lost_flag) and api_ok:
+                    outcome = "lost-race"
+                    break
+                # Idle teardown: only when GitHub currently reports the runner
+                # not busy, no adopted job is tracked, and the runner has been
+                # idle (or never busy) for the full idle timeout.
+                if api_ok and not busy and adopted_id is None \
+                        and time.monotonic() - started_at > self.config.idle_timeout \
+                        and (last_busy_at is None
+                             or time.monotonic() - last_busy_at > self.config.idle_timeout):
                     outcome = "idle-timeout"
                     break
                 if self._wake.wait(self.config.job_poll_interval):
@@ -1100,12 +1238,13 @@ class Broker:
         except Exception as err:
             self.log(f"{repo_cfg.name}: assignment failed: {err}")
         finally:
-            try:
-                self.executor.down_pair(slot)
-            except Exception as err:
-                self.log(f"{repo_cfg.name}: could not stop slot {slot.project}: {err}")
-            if cleanup_runner is not None and cleanup_id is not None:
-                cleanup_runner(cleanup_id)
+            if pair_started:
+                try:
+                    self.executor.down_pair(slot)
+                except Exception as err:
+                    self.log(f"{repo_cfg.name}: could not stop slot {slot.project}: {err}")
+                if cleanup_runner is not None and cleanup_id is not None:
+                    cleanup_runner(cleanup_id)
             for path in (getattr(slot, "override_file", ""),):
                 try:
                     if path and os.path.exists(path):
@@ -1162,6 +1301,21 @@ class Broker:
     def startup(self):
         self.render_slot_files()
         for slot in self.slots:
+            # A previous broker incarnation may have left a runner that
+            # GitHub still reports busy (mid-job). Sweeping its slot pair
+            # would kill that job, so leave it untouched and release the
+            # slot later via _reap_external_slots once GitHub shows idle.
+            try:
+                busy_runner = self._slot_busy_runner(slot)
+            except Exception as err:
+                busy_runner = "unknown"
+                self.log(f"{slot.project}: cannot verify runner state at startup ({err}); not sweeping")
+            if busy_runner:
+                slot.external = True
+                with self._lock:
+                    slot.busy = True
+                self.log(f"{slot.project}: runner {busy_runner} still busy on GitHub; leaving pair untouched")
+                continue
             try:
                 self.executor.sweep(slot)
             except Exception as err:
@@ -1223,7 +1377,10 @@ class FakeGitHub:
         return {"runner": {"id": 999}, "encoded_jit_config": "fake-jit-config-for-one-runner"}
 
     def runners(self, repo):
-        return []
+        return list(getattr(self, "runners_by_repo", {}).get(repo, []))
+
+    def in_progress_jobs(self, repo):
+        return list(getattr(self, "in_progress_by_repo", {}).get(repo, []))
 
     def delete_runner(self, repo, runner_id):
         pass
