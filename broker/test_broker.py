@@ -256,8 +256,10 @@ class TestAssignmentLifecycle(unittest.TestCase):
             self.assertTrue(broker_obj.poll_once())
             wait_idle(broker_obj)
             kinds = [c[0] for c in executor.calls]
-            self.assertEqual(kinds[:2], ["sweep", "sweep"])       # startup, both slots
-            self.assertEqual(kinds[2:], ["wipe", "up", "down"])   # one assignment
+            self.assertEqual(kinds[:4], ["sweep", "volume-rm", "sweep", "volume-rm"])  # startup, both slots
+            self.assertEqual(kinds[4:], ["wipe", "up", "down", "volume-rm"])          # one assignment
+            self.assertEqual([c[1] for c in executor.calls if c[0] == "volume-rm"],
+                             ["jitpool-s1_docker-data", "jitpool-s2_docker-data", "jitpool-s1_docker-data"])
             self.assertEqual(len(github.jit_calls), 1)
             call = github.jit_calls[0]
             self.assertEqual(call["labels"], ["self-hosted", "Linux", broker.ARCH_LABEL, "app-one-ci", "app-one-release"])
@@ -418,6 +420,7 @@ class TestBusyGuard(unittest.TestCase):
             self.assertFalse(broker_obj.slots[0].external)
             self.assertFalse(broker_obj.slots[0].busy)
             self.assertIn("down", [c[0] for c in executor.calls])
+            self.assertIn(("volume-rm", "jitpool-s1_docker-data"), executor.calls)
 
 
 class TestSlotProjectPrefix(unittest.TestCase):
@@ -676,7 +679,10 @@ class TestScaleSets(unittest.TestCase):
             self.assertEqual(len(hub.mints), 1)
             self.assertIn(broker.ARCH_LABEL.lower(), hub.services[[k for k in hub.services][0]].label_set)
             self.assertEqual(hub.removed, [9000 + 7001])
-            self.assertEqual([c[0] for c in executor.calls], ["sweep", "wipe", "up", "down"])
+            self.assertEqual([c[0] for c in executor.calls],
+                             ["sweep", "volume-rm", "wipe", "up", "down", "volume-rm"])
+            self.assertEqual(executor.calls[1], ("volume-rm", "jitpool-s1_docker-data"))
+            self.assertEqual(executor.calls[-1], ("volume-rm", "jitpool-s1_docker-data"))
             for line in logs:
                 self.assertNotIn("fake-scale-jit", line)
 

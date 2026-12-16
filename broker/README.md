@@ -96,6 +96,15 @@ python3 broker.py --config broker.example.json --dry-run --fixture fake-fixture.
 
 Unit tests: `python3 -m unittest test_broker`.
 
+Disk hygiene: the broker deletes each slot's DinD `docker-data` volume
+when the pair is torn down (after every job, on reap of an external
+slot, and on startup sweep), so images and layers built inside job
+DinD daemons cannot accumulate unboundedly inside the volume (on
+Docker Desktop that growth inflates the WSL vhdx until the host disk
+fills). The runner-state volume (tool cache) is kept. Deletion is
+best-effort and only ever runs after the pair's containers are down
+and GitHub no longer reports the slot's runner busy.
+
 ## Mode changes and rollback
 
 - Poll → scale-set (per repo or globally): run the fake tests, set `mode`

@@ -707,6 +707,10 @@ class Slot:
     def state_volume(self):
         return f"{self.project}_runner-state"
 
+    @property
+    def dind_volume(self):
+        return f"{self.project}_docker-data"
+
 
 class RealExecutor:
     """Drives `docker compose` for one slot pair. Never sees any secret except
@@ -753,6 +757,15 @@ class RealExecutor:
     def down_pair(self, slot):
         self._compose(slot, "down", "--remove-orphans", with_override=True)
 
+    def remove_volume(self, name):
+        """Best-effort removal of a slot's DinD data volume. The DinD graph
+        (images/layers built by jobs) otherwise grows without bound inside
+        the volume across every job the slot ever runs."""
+        result = self._run(["docker", "volume", "rm", name], check=False)
+        if result.returncode == 0:
+            self.log(f"{name}: removed DinD volume")
+        return result.returncode == 0
+
     def runner_state(self, slot):
         result = self._run(["docker", "inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}",
                             slot.runner_container], check=False)
@@ -785,6 +798,10 @@ class FakeExecutor:
 
     def down_pair(self, slot):
         self.calls.append(("down", slot.project))
+
+    def remove_volume(self, name):
+        self.calls.append(("volume-rm", name))
+        return True
 
     def runner_state(self, slot):
         state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
@@ -940,6 +957,17 @@ class Broker:
         self._wake = threading.Event()
         self._stopping = threading.Event()
         self._threads = []
+
+    def _remove_dind_volume(self, slot):
+        """Delete the slot's DinD data volume after its pair is down, so
+        job-built images/layers cannot accumulate forever inside the
+        volume. Best-effort: never fail a teardown over volume cleanup.
+        Only ever called after down_pair (containers gone) and never for a
+        slot GitHub still reports busy."""
+        try:
+            self.executor.remove_volume(slot.dind_volume)
+        except Exception as err:
+            self.log(f"{slot.project}: could not remove DinD volume {slot.dind_volume}: {err}")
 
     # -- slot files ---------------------------------------------------------
 
@@ -1135,6 +1163,7 @@ class Broker:
                 continue
             try:
                 self.executor.down_pair(slot)
+                self._remove_dind_volume(slot)
             except Exception as err:
                 self.log(f"{slot.project}: could not stop released slot pair: {err}")
                 continue
@@ -1262,6 +1291,7 @@ class Broker:
             if pair_started:
                 try:
                     self.executor.down_pair(slot)
+                    self._remove_dind_volume(slot)
                 except Exception as err:
                     self.log(f"{repo_cfg.name}: could not stop slot {slot.project}: {err}")
                 if cleanup_runner is not None and cleanup_id is not None:
@@ -1339,6 +1369,7 @@ class Broker:
                 continue
             try:
                 self.executor.sweep(slot)
+                self._remove_dind_volume(slot)
             except Exception as err:
                 self.log(f"{slot.project}: startup sweep failed: {err}")
         self._remove_stale_runners()

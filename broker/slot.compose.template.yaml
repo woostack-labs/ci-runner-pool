@@ -3,8 +3,10 @@
 # repo-scoped JIT runners instead of persistent org runners). The broker
 # renders __PROJECT__ per slot (jitpool-s1, jitpool-s2, ...) and passes the
 # per-job --jitconfig via a short-lived override file
-# (services.runner.command). Volumes persist per slot across jobs (caches);
-# containers are recreated per job. Never `docker compose up` this by hand
+# (services.runner.command). The runner-state volume persists per slot
+# across jobs (tool cache); the broker deletes the DinD docker-data volume
+# at every teardown so job-built images/layers cannot accumulate forever.
+# Containers are recreated per job. Never `docker compose up` this by hand
 # without the broker: the runner entrypoint requires --jitconfig.
 name: __PROJECT__
 
