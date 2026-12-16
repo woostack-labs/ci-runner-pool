@@ -804,17 +804,27 @@ class NoStartScaleSetService(FakeScaleSetService):
 
 
 class ScalesetBusyGitHub(FakeGitHub):
+    """Runner busy until `release()` is called, then for busy_until more polls.
+
+    Holding busy until the test has delivered the lost-assignment message
+    keeps the test deterministic on a loaded host (the assignment thread
+    polls with no delay and could otherwise use up the busy polls first)."""
+
     def __init__(self, hub, busy_until=25):
         super().__init__({"repos": {"example-owner/app-one": {"private": True, "jobs": []}}})
         self.hub = hub
         self.busy_until = busy_until
         self.runner_calls = 0
+        self.released_at = None
+
+    def release(self):
+        self.released_at = self.runner_calls
 
     def runners(self, repo):
         self.runner_calls += 1
         if not self.hub.mints:
             return []
-        busy = self.runner_calls <= self.busy_until
+        busy = self.released_at is None or self.runner_calls <= self.released_at + self.busy_until
         return [{"id": 7, "name": self.hub.mints[-1]["name"],
                  "status": "online" if busy else "offline", "busy": busy}]
 
@@ -882,11 +892,15 @@ class TestScaleSets(unittest.TestCase):
             broker_obj.step_scaleset()  # assignment arrives, runner starts (never marked started)
             hub.mark_canceled(7001)     # GitHub takes the assignment back...
             broker_obj.step_scaleset()  # ...listener records it lost; runner still busy
+            deadline = time.time() + 5
+            while not any("took a different job" in ln for ln in logs) and time.time() < deadline:
+                time.sleep(0.01)
+            github.release()            # only now may the runner go idle
             wait_idle(broker_obj)
             self.assertTrue(any("took a different job" in ln for ln in logs))
             self.assertTrue(any("done (lost-race)" in ln for ln in logs))
             self.assertEqual(len(executor.down_runner_calls), 1)
-            self.assertGreater(executor.down_runner_calls[0], github.busy_until)
+            self.assertGreater(executor.down_runner_calls[0], github.released_at + github.busy_until)
 
     def test_two_brokers_no_duplicate_runners_and_caps(self):
         repo = "example-owner/app-one"
