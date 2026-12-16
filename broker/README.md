@@ -192,4 +192,13 @@ and GitHub no longer reports the slot's runner busy.
   compact the vhdx (`Optimize-VHD -Mode Full`, needs an admin shell with
   Docker stopped) to return freed blocks to the host, and set Docker
   Desktop's disk limit to the compacted size plus headroom so the vhdx
-  can never fill the host disk again.
+  can never fill the host disk again. Note there is
+  no enforced disk-size cap for the WSL 2 backend (the
+  `DiskSizeMiB` setting applies to the Mac and Hyper-V backends and is
+  ignored on WSL 2), so the recurring prune is the guard — pair it with
+  a watchdog in the same scheduled task: when host free space drops
+  below a threshold (50 GB in our setup), stop the broker container
+  (it then starts no new slots; running slot pairs and busy runners
+  are untouched) and write an alert file for the operator. Pool slots
+  also delete their DinD volume at teardown, so a resumed pool does
+  not re-fill the disk this way.
