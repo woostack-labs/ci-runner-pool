@@ -169,3 +169,27 @@ and GitHub no longer reports the slot's runner busy.
 - **Runner shows offline for minutes after a stop (persistent image)** —
   the entrypoint sends SIGTERM to the listener so it closes its session;
   see `pool/entrypoint.sh`.
+- **Host disk fills up / Docker Desktop dies from a full disk (old
+  persistent runners)** — a persistent runner + Docker-in-Docker sidecar
+  pair accumulates per-job service volumes *inside* the sidecar (for
+  example Postgres data volumes from `services:` containers): job
+  containers are cleaned up when jobs end, their anonymous volumes are
+  not, and the sidecar's data volume grows until the host vhdx fills the
+  disk and the engine dies. Pool slots do not leak this way (the broker
+  deletes each slot's DinD volume at teardown); old persistent pairs
+  need a recurring prune. An hourly plain prune is enough — anonymous
+  volumes only, volumes a running container uses are kept:
+  `docker exec <sidecar> docker volume prune -f` plus
+  `docker volume prune -f` on the host. On Windows, run it from a small
+  PowerShell script under Task Scheduler:
+  `schtasks /Create /SC HOURLY /TN "CI-DinD-VolumePrune"`
+  with a script that execs the prune into each running sidecar (skip
+  sidecars that are not running) and logs the reclaimed line; on
+  macOS/Linux the equivalent is a cron line
+  `0 * * * * docker exec <sidecar> docker volume prune -f`.
+  Diagnose with `du -sh` on the sidecar volume's `volumes/`
+  subdirectory (the `overlay2/` graph stays small). After a big prune,
+  compact the vhdx (`Optimize-VHD -Mode Full`, needs an admin shell with
+  Docker stopped) to return freed blocks to the host, and set Docker
+  Desktop's disk limit to the compacted size plus headroom so the vhdx
+  can never fill the host disk again.
