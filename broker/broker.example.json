@@ -8,6 +8,8 @@
   "slots": 2,
   "poll_interval": 20,
   "idle_timeout": 240,
+  "lost_race_grace": 60,
+  "idle_cooldown": 600,
   "job_poll_interval": 10,
   "runner_image": "ci-runner-pool-runner:jit",
   "repos": [
