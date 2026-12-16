@@ -66,6 +66,8 @@ Start from `broker.example.json`:
 | `slots` | Slot pairs on this host. Size the Docker VM first (see top-level README); 2 is a common starting point. |
 | `poll_interval` | Seconds between poll-mode sweeps (scale-set listeners long-poll continuously). |
 | `idle_timeout` | Seconds a started runner may go without its job before teardown (poll mode: lost race; scale-set: reassignment comes from GitHub at ~5 min). |
+| `lost_race_grace` | Minimum age (seconds, default 60) of a runner before a `lost-race` teardown. GitHub's busy flag lags job assignment by seconds, so a runner that just took a different job can look idle. |
+| `idle_cooldown` | Seconds (default 600) the broker skips a job after a runner minted for it hit `idle_timeout` without getting it (e.g. a `max-parallel: 1` matrix shard GitHub lists as queued while its sibling runs). `0` disables. |
 | `job_poll_interval` | Seconds between job-status checks for a running assignment. |
 | `runner_image` | Runner image tag the slots use (informational mirror of the slot template's image; keep them equal). |
 | `repos[]` | Per repo: `name` (`owner/repo`), `labels` (the repo's custom `runs-on` labels), `enabled`, `max_concurrent` (**per host** — partition global bounds across hosts; see top-level README), optional `mode` override, optional `workflows` path allowlist (poll mode only; a selection filter, **not** a safety boundary — see "Mode changes" below). |
@@ -140,8 +142,14 @@ and GitHub no longer reports the slot's runner busy.
 - The broker never stops, replaces, or wipes a slot while GitHub reports
   its runner busy — whichever job that runner took. Teardown happens only
   after the runner exits on its own, when its job completes, or when
-  GitHub shows the runner idle/offline past `idle_timeout`. Startup sweeps
-  likewise skip slots with a still-busy runner and release them later.
+  GitHub shows the runner idle/offline past `idle_timeout`. Because
+  GitHub's busy flag lags, a slot is also never torn down while a
+  `Runner.Worker` process runs in its runner container (`docker top`), and
+  a `lost-race` teardown additionally needs the runner to be older than
+  `lost_race_grace` and two consecutive not-busy polls. Startup sweeps
+  likewise skip slots with a still-busy runner and release them later;
+  such a leftover runner counts against its repo's cap and the global cap
+  until it is released.
   Restart/cutover scripts must check GitHub runner busy state, not just
   container names.
 - Serve only private repos you own, never fork PRs, never
@@ -160,8 +168,9 @@ and GitHub no longer reports the slot's runner busy.
   pins `X64` (see the architecture table in the top-level README). Add an
   x64 host or remove the pin in that repo's workflow.
 - **`lost-race` in the log (poll mode)** — the tracked job was taken by
-  another runner and ours was confirmed not busy, so the slot was torn
-  down; normal when persistent runners share the repo. Stop the
+  another runner and ours was confirmed not busy (no `Runner.Worker`, two
+  consecutive not-busy polls, older than `lost_race_grace`), so the slot
+  was torn down; normal when persistent runners share the repo. Stop the
   persistent runner (without deregistering) to make the repo pool-only.
   A `took a different job` log line means our runner picked up a different
   same-label job; the broker monitors it to completion instead of tearing

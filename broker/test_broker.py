@@ -219,7 +219,7 @@ class TestSelection(unittest.TestCase):
 
 
 def make_broker(tmp, fixture, states=None, logs=None):
-    config = Config(app_id="42", slots=2, max_concurrent=3, poll_interval=1,
+    config = Config(app_id="42", slots=2, max_concurrent=3, poll_interval=1, lost_race_grace=0,
                     job_poll_interval=0, slot_dir=tmp,
                     template_file=os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                "slot.compose.template.yaml"),
@@ -361,7 +361,7 @@ class RecordingExecutor(FakeExecutor):
 
 
 def make_busy_broker(tmp, github, logs):
-    config = Config(app_id="42", slots=2, max_concurrent=3, poll_interval=1,
+    config = Config(app_id="42", slots=2, max_concurrent=3, poll_interval=1, lost_race_grace=0,
                     job_poll_interval=0, idle_timeout=0, slot_dir=tmp,
                     template_file=os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                "slot.compose.template.yaml"),
@@ -421,6 +421,190 @@ class TestBusyGuard(unittest.TestCase):
             self.assertFalse(broker_obj.slots[0].busy)
             self.assertIn("down", [c[0] for c in executor.calls])
             self.assertIn(("volume-rm", "jitpool-s1_docker-data"), executor.calls)
+
+
+class LaggingBusyGitHub(BusyScriptGitHub):
+    """Our runner took a different job than the tracked one, but GitHub
+    reports it busy (and lists the adopted job) only after `lag` runner
+    polls: the 2026-12-16 21:39Z incident shape, where the old lost-race
+    path tore the pair down 3s into the adopted job."""
+
+    def __init__(self, fixture, lag=3, busy_until=25, adopted_id=555):
+        super().__init__(fixture, busy_until=busy_until, adopted_id=adopted_id)
+        self.lag = lag
+
+    def runners(self, repo):
+        self.runner_calls += 1
+        ours = self._ours()
+        if ours is None:
+            return []
+        busy = self.lag < self.runner_calls <= self.busy_until
+        return [{"id": 7, "name": ours, "status": "online", "busy": busy}]
+
+    def in_progress_jobs(self, repo):
+        if self.runner_calls <= self.lag:
+            return []
+        return super().in_progress_jobs(repo)
+
+    def job_status(self, repo, job_id):
+        self.status_calls += 1
+        ours = self._ours()
+        if job_id == self.adopted_id:
+            done = self.runner_calls > self.busy_until
+            return {"status": "completed" if done else "in_progress",
+                    "runner_name": ours or "", "started_at": "2026-01-01T00:00:00Z"}
+        if self.status_calls == 1:
+            return {"status": "queued", "runner_name": "", "started_at": None}
+        return {"status": "in_progress", "runner_name": "old-persistent-runner",
+                "started_at": "2026-01-01T00:00:00Z"}
+
+
+class TakenElsewhereGitHub(BusyScriptGitHub):
+    """Another runner takes the tracked job; ours never gets one."""
+
+    def __init__(self, fixture):
+        super().__init__(fixture, busy_until=0, adopted_id=None)
+
+    def job_status(self, repo, job_id):
+        self.status_calls += 1
+        if self.status_calls == 1:
+            return {"status": "queued", "runner_name": "", "started_at": None}
+        return {"status": "in_progress", "runner_name": "old-persistent-runner",
+                "started_at": "2026-01-01T00:00:00Z"}
+
+
+class TimedExecutor(RecordingExecutor):
+    def __init__(self, github, **kw):
+        super().__init__(github, **kw)
+        self.up_at = None
+        self.down_at = None
+        self.worker_calls = 0
+
+    def up_pair(self, slot):
+        self.up_at = time.monotonic()
+        return super().up_pair(slot)
+
+    def down_pair(self, slot):
+        self.down_at = time.monotonic()
+        super().down_pair(slot)
+
+    def runner_has_worker(self, slot):
+        self.worker_calls += 1
+        return super().runner_has_worker(slot)
+
+
+class TestLostRaceGrace(unittest.TestCase):
+    def _broker(self, tmp, github, logs, grace, workers=None):
+        config = Config(app_id="42", slots=2, max_concurrent=3, poll_interval=1,
+                        job_poll_interval=0, idle_timeout=3600, lost_race_grace=grace, slot_dir=tmp,
+                        template_file=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                   "slot.compose.template.yaml"),
+                        repos=[RepoConfig("example-owner/app-one", ["app-one-ci"], True, 2)])
+        executor = TimedExecutor(github, states=["running"] * 50000, logfn=logs.append, workers=workers)
+        return Broker(config, github, executor, logfn=logs.append), executor
+
+    def test_runner_that_took_other_job_not_torn_down_while_github_lags(self):
+        logs = []
+        jobs = [job(1001, ["self-hosted", "app-one-ci"], "2026-01-01T00:00:00Z")]
+        github = LaggingBusyGitHub(fixture_with(jobs), lag=8, busy_until=25)  # 3 calls before the loop, then 5 lagging polls
+        with tempfile.TemporaryDirectory() as tmp:
+            broker_obj, executor = self._broker(tmp, github, logs, grace=60)
+            broker_obj.startup()
+            self.assertTrue(broker_obj.poll_once())
+            wait_idle(broker_obj)
+            self.assertFalse(any("lost-race" in ln for ln in logs))
+            self.assertTrue(any("done (finished)" in ln for ln in logs))
+            self.assertEqual(len(executor.down_runner_calls), 1)
+            self.assertGreater(executor.down_runner_calls[0], github.busy_until)
+
+    def test_lost_race_needs_grace_period_and_two_not_busy_polls(self):
+        logs = []
+        jobs = [job(1001, ["self-hosted", "app-one-ci"], "2026-01-01T00:00:00Z")]
+        github = TakenElsewhereGitHub(fixture_with(jobs))
+        with tempfile.TemporaryDirectory() as tmp:
+            broker_obj, executor = self._broker(tmp, github, logs, grace=0.4)
+            broker_obj.startup()
+            self.assertTrue(broker_obj.poll_once())
+            wait_idle(broker_obj)
+            self.assertTrue(any("done (lost-race)" in ln for ln in logs))
+            self.assertGreaterEqual(executor.down_at - executor.up_at, 0.35)  # grace measured from assignment start
+            self.assertGreaterEqual(github.runner_calls, 2)
+
+    def test_lost_race_never_while_runner_worker_process_exists(self):
+        logs = []
+        jobs = [job(1001, ["self-hosted", "app-one-ci"], "2026-01-01T00:00:00Z")]
+        github = TakenElsewhereGitHub(fixture_with(jobs))
+        with tempfile.TemporaryDirectory() as tmp:
+            broker_obj, executor = self._broker(tmp, github, logs, grace=0, workers=[True] * 30 + [False])
+            broker_obj.startup()
+            self.assertTrue(broker_obj.poll_once())
+            wait_idle(broker_obj)
+            self.assertTrue(any("running a job GitHub does not report yet" in ln for ln in logs))
+            self.assertTrue(any("done (lost-race)" in ln for ln in logs))
+            self.assertGreaterEqual(executor.worker_calls, 31)  # torn down only after the worker was gone
+
+
+class TestIdleCooldown(unittest.TestCase):
+    def test_job_skipped_after_idle_timeout_until_cooldown_expires(self):
+        logs = []
+        jobs = [job(1001, ["self-hosted", "app-one-ci"], "2026-12-14T15:00:00Z")]
+        jobs[0]["never_starts"] = True  # e.g. a max-parallel matrix shard held by GitHub
+        with tempfile.TemporaryDirectory() as tmp:
+            broker_obj, github, _executor = make_broker(tmp, fixture_with(jobs), states=["running"], logs=logs)
+            broker_obj.config.idle_timeout = 0
+            broker_obj.config.idle_cooldown = 600
+            broker_obj.startup()
+            self.assertTrue(broker_obj.poll_once())
+            wait_idle(broker_obj)
+            self.assertTrue(any("done (idle-timeout)" in ln for ln in logs))
+            self.assertTrue(any("not minting for it again for 600s" in ln for ln in logs))
+            self.assertFalse(broker_obj.poll_once())          # cooling down: no new runner
+            self.assertEqual(len(github.jit_calls), 1)
+            broker_obj._cooldown[1001] = time.monotonic() - 1  # cooldown over
+            self.assertTrue(broker_obj.poll_once())
+            wait_idle(broker_obj)
+            self.assertEqual(len(github.jit_calls), 2)
+
+
+class TestExternalCapAccounting(unittest.TestCase):
+    def test_restart_counts_busy_leftover_runner_against_repo_cap(self):
+        jobs = [job(1001, ["self-hosted", "app-one-ci"], "2026-01-01T00:00:00Z")]
+        with tempfile.TemporaryDirectory() as tmp:
+            broker_obj, github, _executor = make_broker(tmp, fixture_with(jobs))
+            broker_obj.config.repos[0].max_concurrent = 1
+            github.runners_by_repo = {"example-owner/app-one": [
+                {"id": 3, "name": "jitpool-s1-app-one-123-j999", "status": "online", "busy": True}]}
+            broker_obj.startup()
+            self.assertEqual(broker_obj.slots[0].external_repo, "example-owner/app-one")
+            total, by_repo, _ids = broker_obj._counts()
+            self.assertEqual((total, by_repo), (1, {"example-owner/app-one": 1}))
+            self.assertFalse(broker_obj.poll_once())  # cap 1 already used by the leftover runner
+            self.assertEqual(github.jit_calls, [])
+            github.runners_by_repo = {}
+            self.assertTrue(broker_obj.poll_once())   # reaped, now within cap
+            wait_idle(broker_obj)
+            self.assertEqual(len(github.jit_calls), 1)
+
+    def test_slot_found_busy_mid_run_is_held_not_retried(self):
+        logs = []
+        jobs = [job(1001, ["self-hosted", "app-one-ci"], "2026-01-01T00:00:00Z")]
+        with tempfile.TemporaryDirectory() as tmp:
+            broker_obj, github, _executor = make_broker(tmp, fixture_with(jobs), logs=logs)
+            broker_obj.startup()
+            github.runners_by_repo = {"example-owner/app-one": [
+                {"id": 3, "name": "jitpool-s1-app-one-123-j999", "status": "online", "busy": True}]}
+            self.assertTrue(broker_obj.poll_once())
+            for _ in range(100):
+                if not broker_obj.in_flight:
+                    break
+                time.sleep(0.02)
+            slot = broker_obj.slots[0]
+            self.assertTrue(slot.external and slot.busy)
+            self.assertEqual(slot.external_repo, "example-owner/app-one")
+            self.assertTrue(any("holding the slot until it is idle" in ln for ln in logs))
+            github.runners_by_repo = {}
+            broker_obj._reap_external_slots()
+            self.assertFalse(slot.external or slot.busy)
 
 
 class TestSlotProjectPrefix(unittest.TestCase):
@@ -594,7 +778,7 @@ class FakeScaleSetService:
 
 def make_scaleset_broker(tmp, hub, host_id, slots=1, logs=None, github=None,
                          service_cls=None, executor=None):
-    config = Config(app_id="42", slots=slots, max_concurrent=3, mode="scaleset", host_id=host_id,
+    config = Config(app_id="42", slots=slots, max_concurrent=3, mode="scaleset", host_id=host_id, lost_race_grace=0,
                     poll_interval=1, job_poll_interval=0, slot_dir=tmp,
                     template_file=os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                "slot.compose.template.yaml"),
