@@ -211,6 +211,8 @@ class Config:
     runner_image: str = "ci-runner-pool-runner:jit"
     mode: str = "poll"                               # poll (default) or scaleset
     host_id: str = "pool1"                           # unique per host; names scale sets/runners
+    slot_project_prefix: str = "jitpool"             # compose project prefix per slot (jitpool-s1...)
+                                                     # set per broker instance when two brokers share one host
 
     @classmethod
     def from_file(cls, path):
@@ -234,6 +236,7 @@ class Config:
         cfg.runner_image = raw.get("runner_image", cfg.runner_image)
         cfg.mode = str(raw.get("mode", cfg.mode)).strip().lower() or "poll"
         cfg.host_id = str(raw.get("host_id", cfg.host_id)).strip().lower()
+        cfg.slot_project_prefix = str(raw.get("slot_project_prefix", cfg.slot_project_prefix)).strip().lower()
         for entry in raw.get("repos", []):
             cfg.repos.append(RepoConfig(
                 name=entry["name"],
@@ -253,6 +256,8 @@ class Config:
             raise BrokerError(f"mode must be one of {MODES}, got {cfg.mode!r}")
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,40}", cfg.host_id):
             raise BrokerError(f"host_id {cfg.host_id!r} must be lowercase letters/digits/hyphens")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,40}", cfg.slot_project_prefix):
+            raise BrokerError(f"slot_project_prefix {cfg.slot_project_prefix!r} must be lowercase letters/digits/hyphens")
         for repo_cfg in cfg.repos:
             if repo_cfg.mode and repo_cfg.mode not in MODES:
                 raise BrokerError(f"{repo_cfg.name}: mode must be one of {MODES}")
@@ -928,7 +933,8 @@ class Broker:
         self._listener_threads = listener_threads
         self.listeners = {}                    # repo name -> ScaleSetListener
         self._listener_threads_list = []
-        self.slots = [Slot(index=i + 1, project=f"jitpool-s{i + 1}") for i in range(config.slots)]
+        self.slots = [Slot(index=i + 1, project=f"{config.slot_project_prefix}-s{i + 1}")
+                      for i in range(config.slots)]
         self.in_flight = {}                     # job_id -> (slot, repo_name)
         self._lock = threading.Lock()
         self._wake = threading.Event()
@@ -1099,7 +1105,12 @@ class Broker:
         Checks every configured repo (even currently disabled ones): a
         runner from a previous broker incarnation may be mid-job there.
         Raises on API failure so callers can stay conservative."""
-        prefixes = (f"jitpool-s{slot.index}-", f"jitpool-{self.config.host_id}-s{slot.index}-")
+        if self.config.slot_project_prefix != "jitpool":
+            # This instance's runners carry its host_id; other instances on
+            # the same host (different project prefix) are not ours to reap.
+            prefixes = (f"jitpool-{self.config.host_id}-s{slot.index}-",)
+        else:
+            prefixes = (f"jitpool-s{slot.index}-", f"jitpool-{self.config.host_id}-s{slot.index}-")
         for repo_cfg in self.config.repos:
             for record in self.github.runners(repo_cfg.name):
                 name = record.get("name", "")

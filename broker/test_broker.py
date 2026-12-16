@@ -420,6 +420,35 @@ class TestBusyGuard(unittest.TestCase):
             self.assertIn("down", [c[0] for c in executor.calls])
 
 
+class TestSlotProjectPrefix(unittest.TestCase):
+    def _broker(self, tmp, prefix, host_id):
+        config = Config(app_id="42", slots=1, max_concurrent=1, poll_interval=1,
+                        job_poll_interval=0, slot_dir=tmp, host_id=host_id,
+                        slot_project_prefix=prefix,
+                        template_file=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                   "slot.compose.template.yaml"),
+                        repos=[RepoConfig("example-owner/app-one", ["app-one-ci"], True, 1)])
+        github = FakeGitHub({"repos": {"example-owner/app-one": {"private": True, "jobs": []}}})
+        return Broker(config, github, FakeExecutor()), github
+
+    def test_custom_prefix_changes_project_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            broker_obj, _gh = self._broker(tmp, "jitpool-pc-a", "pc-a")
+            self.assertEqual(broker_obj.slots[0].project, "jitpool-pc-a-s1")
+
+    def test_busy_prefix_isolation_between_instances(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            broker_obj, github = self._broker(tmp, "jitpool-pc-a", "pc-a")
+            slot = broker_obj.slots[0]
+            github.runners_by_repo = {"example-owner/app-one": [
+                {"name": "jitpool-s1-app-one-1-j9", "busy": True},
+                {"name": "jitpool-pc-b-s1-app-one-1-j9", "busy": True}]}
+            self.assertIsNone(broker_obj._slot_busy_runner(slot))
+            github.runners_by_repo = {"example-owner/app-one": [
+                {"name": "jitpool-pc-a-s1-app-one-1-j9", "busy": True}]}
+            self.assertEqual(broker_obj._slot_busy_runner(slot), "jitpool-pc-a-s1-app-one-1-j9")
+
+
 class TestWorkflowRestriction(unittest.TestCase):
     def test_same_label_excluded_workflow_skipped(self):
         # app-two production/release/CI all carry app-two-local; the broker is
