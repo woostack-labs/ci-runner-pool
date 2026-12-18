@@ -659,6 +659,98 @@ class TestWorkflowRestriction(unittest.TestCase):
         self.assertIsNone(choose_job(by_repo, [app_two_ci_only], 0, {}, set(), 3))
 
 
+class TestPriorityLabels(unittest.TestCase):
+    """Release/deploy jobs carrying a priority label go first, on a runner
+    that carries only that label, so queued CI can never take that runner."""
+
+    def repos(self, cap=2):
+        return [RepoConfig("example-owner/app-one", ["app-one-ci"], True, cap,
+                           priority_labels=["app-one-release"]),
+                RepoConfig("example-owner/app-two", ["app-two-local"], True, 2,
+                           priority_labels=["app-two-deploy"])]
+
+    def queue(self):
+        return {
+            "example-owner/app-one": {"private": True, "jobs": [
+                job(1, ["self-hosted", "app-one-ci"], "2026-12-14T15:00:00Z"),
+                job(2, ["self-hosted", "app-one-ci"], "2026-12-14T15:01:00Z"),
+                job(3, ["self-hosted", "app-one-release"], "2026-12-14T15:30:00Z")]},
+            "example-owner/app-two": {"private": True, "jobs": [
+                job(4, ["self-hosted", "app-two-local"], "2026-12-14T14:00:00Z"),
+                job(5, ["self-hosted", "app-two-deploy"], "2026-12-14T15:20:00Z")]},
+        }
+
+    def test_priority_jobs_first_oldest_first_across_repos(self):
+        repos = self.repos()
+        by_repo = self.queue()
+        picks = []
+        for _ in range(5):
+            cfg, picked = choose_job(by_repo, repos, 0, {}, set(picks), 9)
+            picks.append(picked["id"])
+        # both priority jobs (older one first), then the rest oldest first
+        self.assertEqual(picks, [5, 3, 4, 1, 2])
+
+    def test_priority_job_still_within_caps(self):
+        repos = self.repos()
+        by_repo = self.queue()
+        # app-one at its cap: its release waits; app-two's deploy goes first
+        _cfg, picked = choose_job(by_repo, repos, 2, {"example-owner/app-one": 2}, {5}, 3)
+        self.assertEqual(picked["id"], 4)
+        self.assertIsNone(choose_job(by_repo, repos, 3, {}, set(), 3))
+
+    def test_runner_labels_never_mix_priority_and_ordinary(self):
+        app_one = self.repos()[0]
+        release = job(3, ["self-hosted", "app-one-release"], "2026-12-14T15:30:00Z")
+        ci = job(1, ["self-hosted", "app-one-ci"], "2026-12-14T15:00:00Z")
+        b = Broker(Config(app_id="1", repos=[app_one]), FakeGitHub({}), FakeExecutor())
+        sys_labels = ["self-hosted", "Linux", broker.ARCH_LABEL]
+        self.assertEqual(b._runner_labels(app_one, release), sys_labels + ["app-one-release"])
+        self.assertEqual(b._runner_labels(app_one, ci), sys_labels + ["app-one-ci"])
+        # even if the priority label is also listed under labels
+        both = RepoConfig("example-owner/app-one", ["app-one-ci", "app-one-release"], True, 2,
+                          priority_labels=["app-one-release"])
+        self.assertEqual(b._runner_labels(both, ci), sys_labels + ["app-one-ci"])
+        self.assertNotIn("app-one-release", both.advertised_labels())
+        # a job needing a priority label plus an ordinary one is not a priority job
+        # and matches no runner this broker mints
+        mixed = job(6, ["self-hosted", "app-one-release", "app-one-ci"], "2026-12-14T15:00:00Z")
+        self.assertEqual(both.priority_labels_for(mixed), [])
+        self.assertFalse(broker.job_is_eligible(mixed, both))
+
+    def test_release_minted_ahead_of_older_queued_ci(self):
+        logs = []
+        jobs = [job(1001, ["self-hosted", "app-one-ci"], "2026-12-14T15:00:00Z"),
+                job(1002, ["self-hosted", "app-one-ci"], "2026-12-14T15:01:00Z"),
+                job(1003, ["self-hosted", "app-one-release"], "2026-12-14T15:30:00Z")]
+        with tempfile.TemporaryDirectory() as tmp:
+            broker_obj, github, _executor = make_broker(tmp, fixture_with(jobs), logs=logs)
+            broker_obj.config.repos[0].labels = ["app-one-ci"]
+            broker_obj.config.repos[0].priority_labels = ["app-one-release"]
+            broker_obj.startup()
+            self.assertTrue(broker_obj.poll_once())
+            wait_idle(broker_obj)
+            first = github.jit_calls[0]
+            self.assertTrue(first["name"].endswith("-j1003"))
+            self.assertEqual(first["labels"], ["self-hosted", "Linux", broker.ARCH_LABEL, "app-one-release"])
+            self.assertTrue(any("priority: app-one-release only" in ln for ln in logs))
+
+    def test_config_parses_and_refuses_scaleset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "broker.json")
+            repo = {"name": "example-owner/app", "labels": ["app-ci"], "priority_labels": ["app-release"]}
+            with open(path, "w") as fh:
+                json.dump({"app_id": "1", "repos": [repo]}, fh)
+            self.assertEqual(Config.from_file(path).repos[0].priority_labels, ["app-release"])
+            with open(path, "w") as fh:
+                json.dump({"app_id": "1", "mode": "scaleset", "repos": [repo]}, fh)
+            with self.assertRaises(broker.BrokerError):
+                Config.from_file(path)
+            with open(path, "w") as fh:
+                json.dump({"app_id": "1", "repos": [dict(repo, priority_labels=["Linux"])]}, fh)
+            with self.assertRaises(broker.BrokerError):
+                Config.from_file(path)
+
+
 class FakeScalesetHub:
     """Fake GitHub assignment service shared by two brokers.
 

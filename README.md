@@ -84,9 +84,10 @@ never uses a self-hosted runner and never uses `pull_request_target`.
 ### Poll mode
 
 Every `poll_interval` seconds the broker lists queued/in-progress jobs per
-repo and picks the oldest eligible one (label subset of the repo's labels,
-repo not public, workflow allowlist if configured, per-repo and global caps
-not reached, not already in flight here). Before starting, it re-checks the
+repo and picks the oldest eligible one (priority jobs first, see "Priority
+labels" below; label subset of the repo's labels, repo not public, workflow
+allowlist if configured, per-repo and global caps not reached, not already
+in flight here). Before starting, it re-checks the
 job: if another runner (for example an older persistent runner on the same
 repo) already took it, the broker backs off without starting anything.
 
@@ -105,6 +106,31 @@ same-label job; that interrupted a production release and motivated this
 guard.) Consequently, the only safe way to keep specific workflows off
 the pool is **label separation**: give those workflows a label the pool's
 runners do not carry.
+
+#### Priority labels (release and deploy jobs first)
+
+The broker only chooses which runner to mint; GitHub chooses which queued
+job that runner gets. A runner carrying both a CI label and a release label
+can therefore still take queued CI ahead of the release. To put release or
+deploy jobs first, give them their own `runs-on` label and list it in the
+repo's `priority_labels` (poll mode only):
+
+- A queued job whose custom labels are all priority labels of its repo is
+  a **priority job**. The broker picks priority jobs before every other
+  queued job, across all repos (oldest priority job first), still within
+  the per-repo and global caps.
+- Its runner is minted with only `self-hosted`, `Linux`, the architecture
+  label and that job's priority labels. No CI job can match it, so the
+  runner can only take a priority job.
+- Ordinary runners never carry a priority label (even if it is also listed
+  under `labels`), so priority jobs run only on priority runners.
+- A priority label with no jobs using it yet is harmless, so add it to
+  `priority_labels` and redeploy the broker *before* a workflow switches
+  its `runs-on` to it; a job whose label no runner offers would otherwise
+  wait.
+- A job that needs a priority label plus an ordinary label is not a
+  priority job and matches no runner the broker mints; keep release and
+  deploy jobs on the priority label alone.
 
 ### Scale-set mode
 
@@ -265,6 +291,8 @@ examples/   host integration examples (launchd LaunchAgent for macOS)
 ## Known limitations
 
 - Scale sets are Public Preview (see above); poll mode is the fallback.
+- Priority labels are poll-mode only (a scale set advertises one label
+  set); the broker refuses to start a scale-set repo with them.
 - Workflow-path allowlists are poll-mode only and are a selection filter,
   not a safety boundary (see above): label separation is the only safe way
   to keep workflows off the pool.

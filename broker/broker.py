@@ -186,12 +186,29 @@ class RepoConfig:
     max_concurrent: int = 1
     workflows: list = field(default_factory=list)  # path allowlist; empty = all workflows
     mode: str = ""                  # "" = Config.mode; per-repo override (poll|scaleset)
+    priority_labels: list = field(default_factory=list)  # poll mode: served first, by runners carrying only them
 
     def effective_mode(self, config):
         return self.mode or config.mode
 
+    def _priority_set(self):
+        return {label.lower() for label in self.priority_labels}
+
     def advertised_labels(self):
-        return SYSTEM_LABELS | {label.lower() for label in self.labels}
+        """Labels an ordinary (non-priority) runner of this repo carries.
+        Priority labels are left off, so only a priority runner can match a
+        priority job and a priority runner can match nothing else."""
+        return SYSTEM_LABELS | ({label.lower() for label in self.labels} - self._priority_set())
+
+    def priority_labels_for(self, job):
+        """Configured priority labels a priority runner for job carries, or []
+        when job is not a priority job (it carries no priority label, or it
+        also needs a label outside the system and priority labels)."""
+        wanted = {str(label).lower() for label in job.get("labels", [])}
+        priority = self._priority_set()
+        if not wanted & priority or not wanted.issubset(SYSTEM_LABELS | priority):
+            return []
+        return [label for label in self.priority_labels if label.lower() in wanted]
 
 
 @dataclass
@@ -249,6 +266,7 @@ class Config:
                 max_concurrent=int(entry.get("max_concurrent", 1)),
                 workflows=[str(x) for x in entry.get("workflows", [])],
                 mode=str(entry.get("mode", "")).strip().lower(),
+                priority_labels=[str(x) for x in entry.get("priority_labels", [])],
             ))
         if cfg.max_concurrent < 1 or cfg.slots < 1:
             raise BrokerError("max_concurrent and slots must be at least 1")
@@ -272,6 +290,15 @@ class Config:
                 raise BrokerError(
                     f"{repo_cfg.name}: workflows allowlist cannot be enforced in scaleset mode; "
                     "set this repo's mode to poll (on all hosts) or remove the allowlist")
+            if repo_cfg.enabled and repo_cfg.effective_mode(cfg) == "scaleset" and repo_cfg.priority_labels:
+                # A scale set advertises one label set; a priority runner needs
+                # its own, so priority labels are a poll-mode feature.
+                raise BrokerError(
+                    f"{repo_cfg.name}: priority_labels need poll mode; "
+                    "set this repo's mode to poll or remove priority_labels")
+            if {x.lower() for x in repo_cfg.priority_labels} & SYSTEM_LABELS:
+                raise BrokerError(f"{repo_cfg.name}: priority_labels cannot include self-hosted, "
+                                  "Linux or the architecture label")
         return cfg
 
 
@@ -656,12 +683,17 @@ def parse_ts(value):
 
 
 def job_is_eligible(job, repo_cfg):
+    if repo_cfg.priority_labels_for(job):
+        return True
     wanted = {str(label).lower() for label in job.get("labels", [])}
     return wanted.issubset(repo_cfg.advertised_labels())
 
 
 def choose_job(jobs_by_repo, repo_cfgs, running_total, running_by_repo, in_flight_ids, max_concurrent):
     """Oldest eligible queued job across enabled repos, honoring caps.
+
+    Priority jobs (carrying one of their repo's priority_labels) go before
+    every other job, oldest first; the caps still apply to them.
 
     jobs_by_repo: {repo_name: {"private": bool, "jobs": [...]}}
     Returns (RepoConfig, job) or None.
@@ -682,7 +714,8 @@ def choose_job(jobs_by_repo, repo_cfgs, running_total, running_by_repo, in_fligh
                 continue
             if repo_cfg.workflows and job.get("workflow_path") not in repo_cfg.workflows:
                 continue  # same label, excluded workflow (e.g. app-two production/release)
-            key = parse_ts(job["created_at"]) if job.get("created_at") else 0
+            key = (0 if repo_cfg.priority_labels_for(job) else 1,
+                   parse_ts(job["created_at"]) if job.get("created_at") else 0)
             if best is None or key < best[0]:
                 best = (key, repo_cfg, job)
     if best is None:
@@ -1046,9 +1079,18 @@ class Broker:
                 del self._cooldown[job_id]
             return set(self._cooldown)
 
-    def _runner_labels(self, repo_cfg):
+    def _runner_labels(self, repo_cfg, job=None):
+        """Labels of a runner minted for job: the system labels plus either
+        only the job's priority labels (a priority job) or the repo's
+        ordinary labels. GitHub hands a runner any queued job its labels
+        match, so a runner carrying only priority labels is the one way to
+        guarantee it serves the priority job and not older queued CI."""
         labels = ["self-hosted", "Linux", ARCH_LABEL]
-        labels += [x for x in repo_cfg.labels if x.lower() not in SYSTEM_LABELS]
+        priority = repo_cfg.priority_labels_for(job) if job is not None else []
+        if priority:
+            return labels + priority
+        excluded = SYSTEM_LABELS | repo_cfg._priority_set()
+        labels += [x for x in repo_cfg.labels if x.lower() not in excluded]
         return labels
 
     def _capacity_for(self, repo_cfg):
@@ -1277,14 +1319,16 @@ class Broker:
                 encoded, cleanup_id = mint(runner_name)
             else:
                 jit = self.github.generate_jitconfig(repo_cfg.name, runner_name,
-                                                     self._runner_labels(repo_cfg), "/srv/runner/work")
+                                                     self._runner_labels(repo_cfg, job), "/srv/runner/work")
                 encoded = jit["encoded_jit_config"]
             self.executor.wipe_workspaces(slot)
             self._write_override(slot, encoded)
             self.executor.up_pair(slot)
             pair_started = True
+            priority = repo_cfg.priority_labels_for(job) if mint is None else []
             self.log(f"{repo_cfg.name}: started runner {runner_name} for job '{job.get('name', '')}' "
-                     f"(slot {slot.project})")
+                     f"(slot {slot.project}"
+                     + (f", priority: {', '.join(priority)} only" if priority else "") + ")")
             # Teardown rule (learned from a production incident): once our
             # runner might be executing ANY job, never tear the pair down on
             # the say-so of the job we minted it for. A JIT runner takes the
