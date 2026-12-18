@@ -15,7 +15,8 @@
   "repos": [
     {
       "name": "example-owner/app-one",
-      "labels": ["app-one-ci", "app-one-release"],
+      "labels": ["app-one-ci"],
+      "priority_labels": ["app-one-release"],
       "enabled": true,
       "max_concurrent": 2
     },
