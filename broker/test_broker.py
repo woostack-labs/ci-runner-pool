@@ -751,6 +751,141 @@ class TestPriorityLabels(unittest.TestCase):
                 Config.from_file(path)
 
 
+class NewestFirstGitHub(FakeGitHub):
+    """Worst case of GitHub's undocumented order: a new runner takes the
+    newest queued job its labels match. Jobs run until finish()."""
+
+    def __init__(self, jobs):
+        super().__init__(fixture_with([]))
+        self.jobs = {j["id"]: dict(j, status="queued", runner_name="") for j in jobs}
+        self.took = []  # job ids in the order runners took them
+
+    def push(self, new_job):
+        self.jobs[new_job["id"]] = dict(new_job, status="queued", runner_name="")
+
+    def finish(self, job_id):
+        self.jobs[job_id]["status"] = "completed"
+
+    def queued_jobs(self, repo):
+        return [dict(j) for j in list(self.jobs.values()) if j["status"] == "queued"]
+
+    def in_progress_jobs(self, repo):
+        return [dict(j) for j in list(self.jobs.values()) if j["status"] == "in_progress"]
+
+    def job_status(self, repo, job_id):
+        found = self.jobs[job_id]
+        return {"status": found["status"], "runner_name": found["runner_name"], "started_at": None}
+
+    def generate_jitconfig(self, repo, name, labels, work_folder):
+        have = {x.lower() for x in labels}
+        matching = [j for j in self.queued_jobs(repo) if {x.lower() for x in j["labels"]} <= have]
+        taken = max(matching, key=lambda j: j["created_at"])["id"]
+        self.jobs[taken].update(runner_name=name, status="in_progress")
+        self.took.append(taken)
+        return super().generate_jitconfig(repo, name, labels, work_folder)
+
+
+class JobBoundExecutor(FakeExecutor):
+    """The slot's runner container exits when the job it took completes."""
+
+    def __init__(self, github):
+        super().__init__(logfn=lambda msg: None)
+        self.github = github
+
+    def runner_state(self, slot):
+        mine = [self.github.jobs[i] for i in self.github.took
+                if self.github.jobs[i]["runner_name"].startswith(f"{slot.project}-")]
+        if mine and mine[-1]["status"] == "completed":
+            return "exited", 0
+        return "running", None
+
+
+def wait_for(condition, timeout=10):
+    deadline = time.time() + timeout
+    while not condition():
+        if time.time() > deadline:
+            raise AssertionError("condition never became true")
+        time.sleep(0.01)
+
+
+class TestOldestJobNotStarved(unittest.TestCase):
+    """GitHub may give a runner any queued job its labels match."""
+
+    def ci_job(self, number, bound):
+        label = f"app-one-ci--{9000 + number}" if bound else "app-one-ci"
+        return job(number, ["self-hosted", "Linux", label], f"2026-01-01T00:{number:02d}:00Z")
+
+    def start_order(self, bound):
+        """Job ids in start order on one slot, a newer job arriving each time."""
+        github = NewestFirstGitHub([self.ci_job(1, bound), self.ci_job(2, bound)])
+        with tempfile.TemporaryDirectory() as tmp:
+            broker_obj, _github, _executor = make_broker(tmp, fixture_with([]))
+            broker_obj.github, broker_obj.executor = github, JobBoundExecutor(github)
+            broker_obj.slots = broker_obj.slots[:1]
+            broker_obj.startup()
+            for number in range(3, 7):
+                self.assertTrue(broker_obj.poll_once())
+                wait_for(lambda: len(github.took) == number - 2)
+                github.push(self.ci_job(number, bound))
+                github.finish(github.took[-1])
+                wait_idle(broker_obj)
+        return github.took
+
+    def test_run_label_serves_oldest_first(self):
+        self.assertEqual(self.start_order(bound=True), [1, 2, 3, 4])
+
+    def test_shared_label_alone_cannot_prevent_starvation(self):
+        self.assertNotIn(1, self.start_order(bound=False))
+
+    def test_run_label_runner_carries_only_that_label(self):
+        repo = RepoConfig("example-owner/app-one", ["app-one-ci"], True, 2,
+                          priority_labels=["app-one-release"])
+        b = Broker(Config(app_id="1", repos=[repo]), FakeGitHub({}), FakeExecutor())
+        sys_labels = ["self-hosted", "Linux", broker.ARCH_LABEL]
+
+        def with_labels(*labels):
+            return job(1, ["self-hosted", *labels], "2026-01-01T00:00:00Z")
+
+        bound = with_labels("app-one-ci--9001")
+        self.assertTrue(broker.job_is_eligible(bound, repo))
+        self.assertEqual(b._runner_labels(repo, bound), sys_labels + ["app-one-ci--9001"])
+        # ordinary and priority jobs keep their runners
+        self.assertEqual(b._runner_labels(repo, with_labels("app-one-ci")), sys_labels + ["app-one-ci"])
+        self.assertEqual(b._runner_labels(repo, with_labels("app-one-release")),
+                         sys_labels + ["app-one-release"])
+        # another repo's label, no suffix, a priority label, or a run label
+        # beside the shared one (whose runner a plain job could take)
+        for labels in (["other-ci--9001"], ["app-one-ci--"], ["app-one-release--9001"],
+                       ["app-one-ci", "app-one-ci--9001"]):
+            self.assertFalse(broker.job_is_eligible(with_labels(*labels), repo), labels)
+
+    def test_passed_over_job_gets_another_runner_at_once(self):
+        github = NewestFirstGitHub([self.ci_job(1, False), self.ci_job(2, False)])
+        with tempfile.TemporaryDirectory() as tmp:
+            broker_obj, _github, _executor = make_broker(tmp, fixture_with([]))
+            broker_obj.github, broker_obj.executor = github, JobBoundExecutor(github)
+            broker_obj.startup()
+            self.assertTrue(broker_obj.poll_once())  # minted for 1, takes 2
+            wait_for(lambda: broker_obj._counts()[2] == {2})
+            self.assertTrue(broker_obj.poll_once())  # 2 still runs
+            wait_for(lambda: github.took == [2, 1])
+            self.assertEqual(broker_obj._counts()[0], 2)
+            github.finish(1)
+            github.finish(2)
+            wait_idle(broker_obj)
+
+    def test_runners_that_took_each_others_jobs_both_count(self):
+        broker_obj = Broker(Config(app_id="1", repos=[LT]), FakeGitHub({}), FakeExecutor())
+        one, two = broker_obj.slots
+        broker_obj.in_flight = {1: (one, LT.name), 2: (two, LT.name)}
+        broker_obj._track_adopted(one, 2)
+        self.assertEqual(broker_obj.in_flight, {2: (one, LT.name), 1: (two, LT.name)})
+        broker_obj._track_adopted(two, 1)
+        self.assertEqual(broker_obj.in_flight, {2: (one, LT.name), 1: (two, LT.name)})
+        broker_obj._track_adopted(two, 3)
+        self.assertEqual(broker_obj.in_flight, {2: (one, LT.name), 3: (two, LT.name)})
+
+
 class FakeScalesetHub:
     """Fake GitHub assignment service shared by two brokers.
 
