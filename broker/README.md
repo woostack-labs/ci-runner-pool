@@ -78,6 +78,9 @@ in the pool's advertised set (`self-hosted`, `Linux`, this host's `X64` or
 A job carrying a priority label is eligible when all its custom labels are
 priority labels; it gets a runner with only those, and ordinary runners
 never carry a priority label.
+A job whose label is `<repo label>--<suffix>` (for example the run ID) gets a
+runner with only that label, which keeps newer jobs from taking it; see "Run
+labels" in the top-level README.
 
 ## Run
 
@@ -123,8 +126,8 @@ and GitHub no longer reports the slot's runner busy.
 - A repo with a `workflows` allowlist cannot use scale-set mode (the
   broker refuses to start and says why). Keep it in poll mode on all hosts
   or split its labels by workflow class. Remember the allowlist is only a
-  selection filter even in poll mode: a started JIT runner takes the
-  oldest queued same-label job, which may be a non-allowlisted workflow.
+  selection filter even in poll mode: a started JIT runner takes
+  any queued same-label job, which may be a non-allowlisted workflow.
   The broker's busy-guard leaves such a runner to finish that job instead
   of tearing it down, but only label separation keeps workflows off the
   pool for certain.

@@ -176,6 +176,7 @@ ARCH_LABEL = arch_label()
 SYSTEM_LABELS = {"self-hosted", "linux", ARCH_LABEL.lower()}
 RUN_STATES = ("queued", "in_progress", "waiting", "pending")
 MODES = ("poll", "scaleset")
+RUN_LABEL_SEPARATOR = "--"      # "<repo label>--<run id>" binds a runner to one run
 
 
 @dataclass
@@ -209,6 +210,18 @@ class RepoConfig:
         if not wanted & priority or not wanted.issubset(SYSTEM_LABELS | priority):
             return []
         return [label for label in self.priority_labels if label.lower() in wanted]
+
+    def run_labels_for(self, job):
+        """The job's run labels ("<ordinary label>--<suffix>"), or [] when it
+        has none or also needs a label that is neither one nor a system label."""
+        ordinary = {label.lower() for label in self.labels} - self._priority_set()
+        custom = [str(label) for label in job.get("labels", [])
+                  if str(label).lower() not in SYSTEM_LABELS]
+        for label in custom:
+            base, _, suffix = label.lower().partition(RUN_LABEL_SEPARATOR)
+            if base not in ordinary or not suffix:
+                return []
+        return custom
 
 
 @dataclass
@@ -683,7 +696,7 @@ def parse_ts(value):
 
 
 def job_is_eligible(job, repo_cfg):
-    if repo_cfg.priority_labels_for(job):
+    if repo_cfg.priority_labels_for(job) or repo_cfg.run_labels_for(job):
         return True
     wanted = {str(label).lower() for label in job.get("labels", [])}
     return wanted.issubset(repo_cfg.advertised_labels())
@@ -1081,14 +1094,15 @@ class Broker:
 
     def _runner_labels(self, repo_cfg, job=None):
         """Labels of a runner minted for job: the system labels plus either
-        only the job's priority labels (a priority job) or the repo's
-        ordinary labels. GitHub hands a runner any queued job its labels
-        match, so a runner carrying only priority labels is the one way to
-        guarantee it serves the priority job and not older queued CI."""
+        only the job's priority labels (a priority job), only its run
+        labels, or the repo's ordinary labels. GitHub hands a runner any
+        queued job its labels match, in no documented order, so labels no
+        other job carries are the one way to guarantee which job it serves."""
         labels = ["self-hosted", "Linux", ARCH_LABEL]
-        priority = repo_cfg.priority_labels_for(job) if job is not None else []
-        if priority:
-            return labels + priority
+        if job is not None:
+            own = repo_cfg.priority_labels_for(job) or repo_cfg.run_labels_for(job)
+            if own:
+                return labels + own
         excluded = SYSTEM_LABELS | repo_cfg._priority_set()
         labels += [x for x in repo_cfg.labels if x.lower() not in excluded]
         return labels
@@ -1207,13 +1221,31 @@ class Broker:
     def _adopted_job(self, repo_cfg, runner_name):
         """Id of the in-progress job our runner actually took, if any.
 
-        A JIT runner takes the oldest queued job its labels match, which is
-        not necessarily the job this broker minted it for (jobs of one repo
+        A JIT runner takes any queued job its labels match, which is not
+        necessarily the job this broker minted it for (jobs of one repo
         sharing a label are indistinguishable to GitHub)."""
         for job in self.github.in_progress_jobs(repo_cfg.name):
             if job.get("runner_name") == runner_name:
                 return job["id"]
         return None
+
+    def _in_flight_key(self, slot):
+        """Job id slot is in flight for, or None. Caller holds the lock."""
+        return next((j for j, (s, _n) in self.in_flight.items() if s is slot), None)
+
+    def _track_adopted(self, slot, adopted_id):
+        """Count slot as in flight for the job its runner took, so the job it
+        was minted for can get another runner now, not when this one ends.
+        If another slot was minted for the adopted job, the two swap jobs."""
+        with self._lock:
+            minted_id = self._in_flight_key(slot)
+            if minted_id is None or minted_id == adopted_id:
+                return
+            entry = self.in_flight.pop(minted_id)
+            other = self.in_flight.pop(adopted_id, None)
+            self.in_flight[adopted_id] = entry
+            if other is not None:
+                self.in_flight[minted_id] = other
 
     def _slot_busy_runner(self, slot):
         """Name of a still-busy runner belonging to this slot, or None."""
@@ -1331,9 +1363,9 @@ class Broker:
                      + (f", priority: {', '.join(priority)} only" if priority else "") + ")")
             # Teardown rule (learned from a production incident): once our
             # runner might be executing ANY job, never tear the pair down on
-            # the say-so of the job we minted it for. A JIT runner takes the
-            # oldest queued same-label job, which may be a different job
-            # than the tracked one. Tear down only when the runner container
+            # the say-so of the job we minted it for. A JIT runner takes any
+            # queued same-label job, which may be a different job than the
+            # tracked one. Tear down only when the runner container
             # exited on its own, when GitHub confirms our runner is not busy
             # and holds no job, or when the tracked/adopted job completed.
             got_job = False
@@ -1359,6 +1391,8 @@ class Broker:
                             target_taken = True
                         if adopted_id is None:
                             adopted_id = self._adopted_job(repo_cfg, runner_name)
+                            if adopted_id is not None:
+                                self._track_adopted(slot, adopted_id)
                         if adopted_id is not None:
                             got_job = True
                             if self.github.job_status(repo_cfg.name, adopted_id)["status"] == "completed":
@@ -1439,7 +1473,7 @@ class Broker:
                 except OSError:
                     pass
             with self._lock:
-                self.in_flight.pop(job["id"], None)
+                self.in_flight.pop(self._in_flight_key(slot), None)
                 slot.busy = keep_external
                 if outcome == "idle-timeout" and mint is None and self.config.idle_cooldown > 0:
                     self._cooldown[job["id"]] = time.monotonic() + self.config.idle_cooldown

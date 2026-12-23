@@ -92,9 +92,13 @@ job: if another runner (for example an older persistent runner on the same
 repo) already took it, the broker backs off without starting anything.
 
 One GitHub behavior shapes everything below: **a JIT runner, once started,
-takes the oldest queued job its labels match — which may be a different job
-than the one the broker minted it for.** Jobs that share a label are
-indistinguishable to GitHub, and a workflow allowlist only filters which
+takes any queued job its labels match — often a different job than the one
+the broker minted it for, and not necessarily the oldest.** GitHub does not
+document an order, and newer jobs are regularly seen to go first, so a job
+can be passed over many times (see "Run labels" below). When that happens
+the broker counts the runner against the job it took and lets the
+passed-over job have another runner within the caps. Jobs that share a
+label are indistinguishable to GitHub, and a workflow allowlist only filters which
 jobs the broker *requests*; it cannot control which job a started runner
 picks up. The broker therefore never tears a slot pair down while GitHub
 reports its runner busy, whichever job the runner took: it adopts and
@@ -131,6 +135,31 @@ repo's `priority_labels` (poll mode only):
 - A job that needs a priority label plus an ordinary label is not a
   priority job and matches no runner the broker mints; keep release and
   deploy jobs on the priority label alone.
+
+#### Run labels (oldest job first)
+
+The broker mints for the oldest job, but only a label that no other run
+carries makes GitHub give the runner to that job. To get oldest-first order,
+append `--` and the run ID to the repo's label in the workflow (poll mode
+only):
+
+```yaml
+runs-on: [self-hosted, Linux, "app-one-ci--${{ github.run_id }}"]
+```
+
+- `broker.json` keeps the plain label (`app-one-ci`). A job whose only custom
+  labels are such run labels gets a runner carrying just those, which no
+  other run's job can take.
+- Jobs of one run that share the label can still swap runners with each
+  other. Give each its own suffix if that matters, for example
+  `--${{ github.run_id }}-lint`, or `--${{ github.run_id }}-${{ strategy.job-index }}`
+  in a matrix.
+- Use the run label *instead of* the plain label. A job asking for both
+  matches no runner the broker mints.
+- Update every host's broker *before* a workflow switches; an older broker
+  ignores these jobs, and so do persistent runners. Jobs on the plain label
+  keep working as before, without an order guarantee.
+- Priority labels take no suffix.
 
 ### Scale-set mode
 
@@ -293,6 +322,8 @@ examples/   host integration examples (launchd LaunchAgent for macOS)
 - Scale sets are Public Preview (see above); poll mode is the fallback.
 - Priority labels are poll-mode only (a scale set advertises one label
   set); the broker refuses to start a scale-set repo with them.
+- Run labels are poll-mode only for the same reason: a scale set never
+  matches them, so a job using one would wait.
 - Workflow-path allowlists are poll-mode only and are a selection filter,
   not a safety boundary (see above): label separation is the only safe way
   to keep workflows off the pool.
