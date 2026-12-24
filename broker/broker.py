@@ -176,6 +176,7 @@ ARCH_LABEL = arch_label()
 SYSTEM_LABELS = {"self-hosted", "linux", ARCH_LABEL.lower()}
 RUN_STATES = ("queued", "in_progress", "waiting", "pending")
 PRIVATE_RECHECK = 60            # seconds an answer to "is this repo private?" is reused
+PROBLEM_LOG_INTERVAL = 3600     # seconds before a problem that lasts is logged again
 RUN_LABEL_SEPARATOR = "--"      # "<repo label>--<run id>" binds a runner to one run
 # Events whose runs count for a priority_branch. An allowlist: GitHub also
 # reports that branch for events a pull request causes (workflow_run, issue_comment).
@@ -520,7 +521,7 @@ class Slot:
     compose_file: str = ""
     override_file: str = ""
     busy: bool = False
-    external: bool = False  # a previous broker's runner is still busy on GitHub; do not touch this slot
+    external: bool = False  # a previous broker's runner is still busy; do not touch this slot
     external_repo: str = ""  # repo of that busy runner; it counts against the repo's cap
     wipe_failed: bool = False  # out of use (and busy) until a wipe works
 
@@ -588,7 +589,8 @@ class RealExecutor:
         return result
 
     def down_pair(self, slot):
-        self._compose(slot, "down", "--remove-orphans", with_override=True)
+        # Without the override file, which can be gone by now; down doesn't need it.
+        self._compose(slot, "down", "--remove-orphans", check=True)
 
     def remove_volume(self, name):
         """Best-effort removal of a slot's DinD data volume. The DinD graph
@@ -673,6 +675,7 @@ class Broker:
         self.in_flight = {}                     # job_id -> (slot, repo_name)
         self._cooldown = {}                     # job_id -> monotonic time until which it is skipped
         self._private = {}                      # repo -> (monotonic time of the check, answer)
+        self._problems = {}                     # (repo or slot, what failed) -> monotonic time it was logged
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._stopping = threading.Event()
@@ -769,6 +772,17 @@ class Broker:
         thread.start()
         return True
 
+    def _log_problem(self, name, what, message):
+        """Log a problem of a repo or slot when it starts, then once per
+        PROBLEM_LOG_INTERVAL until _problem_over, not on every poll."""
+        logged_at = self._problems.get((name, what))
+        if logged_at is None or time.monotonic() - logged_at >= PROBLEM_LOG_INTERVAL:
+            self._problems[name, what] = time.monotonic()
+            self.log(f"{name}: {message}")
+
+    def _problem_over(self, name, what):
+        self._problems.pop((name, what), None)
+
     def _is_private(self, repo):
         """GitHub's answer, at most PRIVATE_RECHECK seconds old: True, False,
         or None if the check failed. Only True allows a new runner."""
@@ -777,11 +791,15 @@ class Broker:
             return private
         try:
             private = self.github.repo_is_private(repo)
-            if not private:
-                self.log(f"{repo}: not private on GitHub; starting no runners for it")
+            self._problem_over(repo, "check")
+            if private:
+                self._problem_over(repo, "public")
+            else:
+                self._log_problem(repo, "public", "not private on GitHub; starting no runners for it")
         except Exception as err:
             private = None
-            self.log(f"{repo}: cannot confirm that it is private ({err}); starting no runners for it")
+            self._log_problem(repo, "check",
+                              f"cannot confirm that it is private ({err}); starting no runners for it")
         self._private[repo] = (time.monotonic(), private)
         return private
 
@@ -803,8 +821,9 @@ class Broker:
                     "private": private,
                     "jobs": self.github.queued_jobs(repo_cfg.name) if private else [],
                 }
+                self._problem_over(repo_cfg.name, "poll")
             except Exception as err:  # one repo must not stall the others
-                self.log(f"{repo_cfg.name}: poll failed: {err}")
+                self._log_problem(repo_cfg.name, "poll", f"poll failed: {err}")
         chosen = choose_job(jobs_by_repo, self.config.repos, total, by_repo,
                             in_flight_ids | self._cooling_job_ids(), self.config.max_concurrent)
         if chosen is None:
@@ -856,13 +875,23 @@ class Broker:
         """(name, repo) of a still-busy runner belonging to this slot, or (None, None).
 
         Checks every configured repo (even currently disabled ones): a
-        runner from a previous broker incarnation may be mid-job there.
-        Raises on API failure so callers can stay conservative."""
+        runner from a previous broker incarnation may be mid-job there. For a
+        repo that GitHub can't list, or that is no longer configured, the
+        slot's own container tells; the repo is then ""."""
         for repo_cfg in self.config.repos:
-            for record in self.github.runners(repo_cfg.name):
+            try:
+                records = self.github.runners(repo_cfg.name)
+                self._problem_over(repo_cfg.name, "runners")
+            except Exception as err:  # one repo must not hold up the others
+                self._log_problem(repo_cfg.name, "runners", f"cannot list its runners ({err}); "
+                                  "going by the slots' containers")
+                continue
+            for record in records:
                 name = record.get("name", "")
                 if record.get("busy") and name.startswith(f"jitpool-s{slot.index}-"):
                     return name, repo_cfg.name
+        if self._may_have_job(slot):
+            return slot.runner_container, ""
         return None, None
 
     def _reap_external_slots(self):
@@ -873,19 +902,15 @@ class Broker:
             with self._lock:
                 if any(s is slot for s, _n in self.in_flight.values()):
                     continue
-            try:
-                busy_runner = self._slot_busy_runner(slot)
-            except Exception as err:
-                self.log(f"{slot.project}: cannot verify external runner state ({err}); leaving slot untouched")
-                continue
-            if busy_runner or self._may_have_job(slot):
+            if self._slot_busy_runner(slot):
                 continue
             try:
                 self.executor.down_pair(slot)
                 self._remove_dind_volume(slot)
             except Exception as err:
-                self.log(f"{slot.project}: could not stop released slot pair: {err}")
+                self._log_problem(slot.project, "down", f"could not stop released slot pair: {err}")
                 continue
+            self._problem_over(slot.project, "down")
             slot.external = False
             slot.external_repo = ""
             with self._lock:
@@ -942,22 +967,17 @@ class Broker:
             if current["runner_name"] and current["status"] != "queued":
                 self.log(f"{repo_cfg.name}: job {job['id']} already taken by another runner; skipping")
                 return
-            # Never wipe/replace a slot whose previous runner GitHub still
-            # reports busy (e.g. left by a crashed or restarted broker).
-            try:
-                busy_runner, busy_repo = self._slot_busy(slot)
-            except Exception as err:
-                self.log(f"{repo_cfg.name}: cannot verify slot {slot.project} runner state ({err}); skipping")
-                outcome = "slot-state-unknown"
-                return
+            # Never wipe/replace a slot whose previous runner is still
+            # busy (e.g. left by a crashed or restarted broker).
+            busy_runner, busy_repo = self._slot_busy(slot)
             if busy_runner:
                 # Keep the slot out of rotation (and counted against its
-                # repo's cap) until the reaper sees GitHub report it idle,
+                # repo's cap) until the reaper sees it idle,
                 # instead of re-trying it every poll.
-                self.log(f"{repo_cfg.name}: slot {slot.project} runner {busy_runner} still busy on GitHub; "
+                self.log(f"{repo_cfg.name}: slot {slot.project} runner {busy_runner} still busy; "
                          "holding the slot until it is idle")
                 slot.external = True
-                slot.external_repo = busy_repo or ""
+                slot.external_repo = busy_repo
                 keep_external = True
                 outcome = "slot-externally-busy"
                 return
@@ -987,6 +1007,8 @@ class Broker:
             # tracked one. Tear down only when the runner container
             # exited on its own, when GitHub confirms our runner is not busy
             # and holds no job, or when the tracked/adopted job completed.
+            # If GitHub can't be asked, only a runner that is past the idle
+            # timeout and has no Runner.Worker process goes.
             got_job = False
             adopted_id = None
             announced_adopt = False
@@ -1019,7 +1041,8 @@ class Broker:
                         last_busy_at = time.monotonic()
                 except Exception as err:
                     api_ok = False
-                    self.log(f"{repo_cfg.name}: runner {runner_name} status check failed (not tearing down): {err}")
+                    self._log_problem(repo_cfg.name, runner_name,
+                                      f"runner {runner_name} status check failed (not tearing down): {err}")
                 state, _code = self.executor.runner_state(slot)
                 if state in ("exited", "dead", "missing"):
                     outcome = "finished" if got_job else "exited-no-job"
@@ -1061,19 +1084,21 @@ class Broker:
                         break
                     except Exception as err:
                         self.log(f"{repo_cfg.name}: could not remove waiting runner {runner_name}: {err}")
-                # Idle teardown: only when GitHub currently reports the runner
-                # not busy, no adopted job is tracked, the runner has been
+                # Idle teardown: only when GitHub doesn't report the runner
+                # busy, no adopted job is tracked, the runner has been
                 # idle (or never busy) for the full idle timeout, and no
-                # Runner.Worker process runs in the slot.
-                if api_ok and not busy and adopted_id is None \
+                # Runner.Worker process runs in the slot. The last one also
+                # decides when GitHub can't be asked, so that a repo that is
+                # gone doesn't keep the slot.
+                if not busy and adopted_id is None \
                         and time.monotonic() - started_at > self.config.idle_timeout \
                         and (last_busy_at is None
                              or time.monotonic() - last_busy_at > self.config.idle_timeout):
-                    if self._worker_running(slot):
+                    if self._may_have_job(slot):
                         got_job = True
                         last_busy_at = time.monotonic()
                     else:
-                        outcome = "idle-timeout"
+                        outcome = "idle-timeout" if api_ok else "idle-unreadable"
                         break
                 if self._wake.wait(self.config.job_poll_interval):
                     self._wake.clear()
@@ -1094,6 +1119,7 @@ class Broker:
                         os.remove(path)
                 except OSError:
                     pass
+            self._problem_over(repo_cfg.name, runner_name)
             with self._lock:
                 self.in_flight.pop(self._in_flight_key(slot), None)
                 slot.busy = keep_external or wipe_failed
@@ -1111,22 +1137,14 @@ class Broker:
     def startup(self):
         self.render_slot_files()
         for slot in self.slots:
-            # A previous broker incarnation may have left a runner that
-            # GitHub still reports busy (mid-job). Sweeping its slot pair
-            # would kill that job, so leave it untouched and release the
-            # slot later via _reap_external_slots once GitHub shows idle.
-            busy_repo = None
-            try:
-                busy_runner, busy_repo = self._slot_busy(slot)
-            except Exception as err:
-                busy_runner = "unknown"
-                self.log(f"{slot.project}: cannot verify runner state at startup ({err}); not sweeping")
-            if not busy_runner and self._may_have_job(slot):
-                # Probably running a job of a repo that is no longer in the config.
-                busy_runner = slot.runner_container
+            # A previous broker incarnation may have left a runner that is
+            # still busy (mid-job). Sweeping its slot pair would kill that
+            # job, so leave it untouched and release the slot later via
+            # _reap_external_slots once it is idle.
+            busy_runner, busy_repo = self._slot_busy(slot)
             if busy_runner:
                 slot.external = True
-                slot.external_repo = busy_repo or ""
+                slot.external_repo = busy_repo
                 with self._lock:
                     slot.busy = True
                 self.log(f"{slot.project}: runner {busy_runner} still busy; leaving pair untouched"

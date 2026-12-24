@@ -147,7 +147,7 @@ Use cron on macOS and Linux. On Windows, put the commands in a script and schedu
 | `took a different job` | Normal with shared labels. The broker follows that job to its end. |
 | `done (lost-race)` | Another runner took the job, and this one was idle. Normal while a [persistent runner](../docs/job-assignment.md#which-job-goes-next) serves the same repository. |
 | `got no runner within the idle timeout` | GitHub listed the job as queued but didn't hand it out, for example because of `max-parallel` in a matrix. The broker tries again after `idle_cooldown`. |
-| `not private on GitHub`, `cannot confirm that it is private` | The repository gets no runner. The broker asks again every minute. If the check keeps failing, see whether the App still covers the repository. |
+| `not private on GitHub`, `cannot confirm that it is private` | The repository gets no runner. The broker asks again every minute and logs a lasting problem once an hour. If the check keeps failing, see whether the App still covers the repository. |
 | `could not empty the workspace and /tmp` | The slot takes no job. The broker keeps trying and logs `wipe works again`. The reason is in the same line. |
 | The host's disk fills up | See [Disk space](#disk-space). |
 

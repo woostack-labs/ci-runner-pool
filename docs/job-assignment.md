@@ -160,5 +160,8 @@ did, and interrupted a production release. GitHub's busy flag lags by seconds, s
 - After another runner took the job, the pair goes only once the runner is older than `lost_race_grace` and
   two checks in a row found it idle.
 
+If GitHub can't list a repository's runners, for example because the App was removed from it, the process
+check decides alone. The other repositories are served as usual.
+
 A restarted broker leaves busy runners from before the restart alone. Each keeps its slot, and counts
-against the caps, until GitHub shows it idle.
+against the caps, until it is idle.
