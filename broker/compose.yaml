@@ -1,9 +1,10 @@
 # jit-pool broker on one host (Windows PC under Docker Desktop, a Mac under
 # Docker Desktop/OrbStack/Colima, or a Linux box). The GitHub App private key
 # lives on the host at ./secrets/github-app-key.pem and is mounted read-only;
-# it is never an env var, never in the image, and never visible to job
-# containers (jobs run in separate slot containers whose Docker daemon is a
-# private DinD sidecar, not this host daemon). broker.json (App/installation
+# it is never an env var, never in the image, and not mounted into job
+# containers. That does not keep hostile code away from it: a slot's Docker
+# daemon is privileged, so a job can break out of its containers and reach
+# this host's daemon, this broker and the key. broker.json (App/installation
 # IDs and caps; no secrets) is likewise mounted read-only from the host and
 # is git-ignored — copy broker.example.json to broker.json first.
 # The broker needs the host Docker socket to start slot pairs, which makes

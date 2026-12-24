@@ -45,6 +45,11 @@ jobs:
         run: docker buildx build --platform linux/amd64 --load -t ci-runner-pool-runner:local pool
       - name: Smoke check the image
         run: docker run --rm --entrypoint bash ci-runner-pool-runner:local -c 'uname -m && go version && node --version'
+      - name: Check that a slot is emptied between jobs
+        working-directory: broker
+        env:
+          RUNNER_IMAGE: ci-runner-pool-runner:local
+        run: python3 -m unittest -v test_broker.TestWipe
       - name: Build broker image
         run: docker build -t ci-runner-pool-broker:local broker
 

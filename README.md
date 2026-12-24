@@ -96,7 +96,8 @@ You need Docker with about 7 GB of memory per slot plus 2 GB, on a
 - The broker holds the host's Docker socket and each slot's Docker daemon is privileged. Treat both
   as root in the Docker VM, and use a host you would trust as CI infrastructure.
 - The GitHub App key is a file on the host that only the broker mounts.
-- Workspaces are wiped between jobs. A slot's caches and `/tmp` are not, even between repositories.
+- The broker starts runners only for repositories that GitHub says are private, and asks again every minute.
+- Each job starts with an empty workspace and `/tmp`. A slot's caches stay, even between repositories.
 - Only labels keep a workflow off the pool.
 
 Read [Security](docs/security.md) before you add a repository.

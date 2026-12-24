@@ -9,10 +9,12 @@ import base64
 import hashlib
 import json
 import os
+import subprocess
 import tempfile
 import time
 import unittest
 import urllib.parse
+from unittest import mock
 
 import broker
 from broker import (AppAuth, Broker, Config, FakeExecutor, FakeGitHub, GitHub,
@@ -536,8 +538,9 @@ class TestLostRaceGrace(unittest.TestCase):
         jobs = [job(1001, ["self-hosted", "app-one-ci"], "2026-01-01T00:00:00Z")]
         github = TakenElsewhereGitHub(fixture_with(jobs))
         with tempfile.TemporaryDirectory() as tmp:
-            broker_obj, executor = self._broker(tmp, github, logs, grace=0, workers=[True] * 30 + [False])
+            broker_obj, executor = self._broker(tmp, github, logs, grace=0)
             broker_obj.startup()
+            executor.workers = [True] * 30 + [False]
             self.assertTrue(broker_obj.poll_once())
             wait_idle(broker_obj)
             self.assertTrue(any("running a job GitHub does not report yet" in ln for ln in logs))
@@ -991,6 +994,250 @@ class TestArchLabel(unittest.TestCase):
         self.assertEqual(broker.arch_label("arm64"), "ARM64")
         self.assertEqual(broker.arch_label("aarch64"), "ARM64")
         self.assertIn(broker.ARCH_LABEL.lower(), broker.SYSTEM_LABELS)
+
+
+APP = "example-owner/app-one"
+
+
+class WaitingRunnerGitHub(FakeGitHub):
+    """Our runner stays registered and idle until it is removed or gets a job."""
+
+    def __init__(self, jobs):
+        super().__init__(fixture_with(jobs))
+        self.private_checks = 0
+        self.check_error = None
+        self.runner_calls = 0
+        self.busy = False
+        self.refuse_delete = False
+
+    def set_private(self, private):
+        self.fixture["repos"][APP]["private"] = private
+
+    def repo_is_private(self, repo):
+        self.private_checks += 1
+        if self.check_error:
+            raise broker.BrokerError(self.check_error)
+        return super().repo_is_private(repo)
+
+    def runners(self, repo):
+        self.runner_calls += 1
+        if not self.jit_calls or self.deleted_runners:
+            return []
+        return [{"id": 7, "name": self.jit_calls[-1]["name"], "busy": self.busy}]
+
+    def delete_runner(self, repo, runner_id):
+        if self.refuse_delete:
+            raise broker.BrokerError("HTTP 422 still running a job")
+        super().delete_runner(repo, runner_id)
+
+
+class TestPrivateOnly(unittest.TestCase):
+    def setUp(self):
+        self.logs = []
+        waiting = job(1001, ["self-hosted", "app-one-ci"], "2026-01-01T00:00:00Z")
+        waiting["never_starts"] = True
+        self.github = WaitingRunnerGitHub([waiting])
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.broker, _github, self.executor = make_broker(tmp.name, {}, states=["running"], logs=self.logs)
+        self.broker.github = self.github
+        self.broker.config.job_poll_interval = 0.01
+
+    def always_recheck(self):
+        patcher = mock.patch.object(broker, "PRIVATE_RECHECK", 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def logged(self, text):
+        return any(text in line for line in self.logs)
+
+    def wait_for(self, condition):
+        deadline = time.time() + 10
+        while not condition():
+            self.assertLess(time.time(), deadline, "timed out")
+            time.sleep(0.01)
+
+    def start_waiting_runner(self):
+        self.broker.startup()
+        self.assertTrue(self.broker.poll_once())
+        self.wait_for(lambda: self.logged("started runner"))
+
+    def assert_runner_stays(self):
+        time.sleep(0.2)
+        self.assertNotIn("down", [c[0] for c in self.executor.calls])
+
+    def finish_runner(self):
+        self.executor.states = ["exited"]
+        wait_idle(self.broker)
+
+    def test_not_private_at_start_then_private(self):
+        self.always_recheck()
+        self.github.set_private(False)
+        self.broker.startup()
+        self.assertFalse(self.broker.poll_once())
+        self.assertEqual(self.github.jit_calls, [])
+        self.assertTrue(self.logged("not private on GitHub"))
+        self.github.set_private(True)  # served again without a restart
+        self.assertTrue(self.broker.poll_once())
+        self.finish_runner()
+
+    def test_failed_check_starts_nothing_until_it_works_again(self):
+        self.always_recheck()
+        self.github.check_error = "HTTP 500"
+        self.broker.startup()
+        self.assertFalse(self.broker.poll_once())
+        self.assertEqual(self.github.jit_calls, [])
+        self.assertTrue(self.logged("cannot confirm that it is private (HTTP 500)"))
+        self.github.check_error = None
+        self.assertTrue(self.broker.poll_once())
+        self.finish_runner()
+
+    def test_recent_answer_is_reused_then_checked_again(self):
+        self.github.set_private(False)
+        self.broker.startup()
+        self.broker.poll_once()
+        self.broker.poll_once()
+        self.assertEqual(self.github.private_checks, 1)
+        self.always_recheck()
+        self.broker.poll_once()
+        self.assertEqual(self.github.private_checks, 2)
+
+    def test_client_does_not_remember_the_answer(self):
+        client = GitHub(None)
+        answers = [{"private": True}, {"private": False}]
+        client.request = lambda *args, **kwargs: answers.pop(0)
+        self.assertEqual([client.repo_is_private(APP), client.repo_is_private(APP)], [True, False])
+
+    def test_waiting_runner_removed_when_repo_turns_public(self):
+        self.always_recheck()
+        self.start_waiting_runner()
+        self.github.set_private(False)
+        wait_idle(self.broker)
+        self.assertEqual(self.github.deleted_runners, [7])
+        self.assertTrue(self.logged("done (not-private)"))
+        self.assertIn("down", [c[0] for c in self.executor.calls])
+        self.assertFalse(self.broker.poll_once())
+
+    def test_runner_with_a_job_finishes_when_repo_turns_public(self):
+        self.always_recheck()
+        self.start_waiting_runner()
+        self.github.busy = True
+        seen = self.github.runner_calls
+        self.wait_for(lambda: self.github.runner_calls >= seen + 2)  # the broker has seen it busy
+        self.github.set_private(False)
+        self.assert_runner_stays()
+        self.assertEqual(self.github.deleted_runners, [])
+        self.finish_runner()
+
+    def test_runner_github_refuses_to_remove_is_kept(self):
+        self.always_recheck()
+        self.start_waiting_runner()
+        self.github.refuse_delete = True
+        self.github.set_private(False)
+        self.wait_for(lambda: self.logged("could not remove waiting runner"))
+        self.assert_runner_stays()
+        self.finish_runner()
+
+    def test_failed_check_leaves_the_waiting_runner_alone(self):
+        self.always_recheck()
+        self.start_waiting_runner()
+        self.github.check_error = "HTTP 500"
+        self.wait_for(lambda: self.logged("cannot confirm"))
+        self.assert_runner_stays()
+        self.assertEqual(self.github.deleted_runners, [])
+        self.finish_runner()
+
+
+class TestNothingToServe(unittest.TestCase):
+    """Without repositories the broker still starts and removes its idle runners."""
+
+    def broker(self, repos):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "broker.json")
+            with open(path, "w") as fh:
+                json.dump({"repos": repos}, fh)
+            config = Config.from_file(path)
+        config.slot_dir = tempfile.mkdtemp()
+        config.template_file = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                            "slot.compose.template.yaml")
+        self.logs = []
+        self.executor = FakeExecutor()
+        return Broker(config, FakeGitHub({"repos": {}}), self.executor, logfn=self.logs.append)
+
+    def test_idle_runners_are_removed(self):
+        for repos in ([], [{"name": APP, "enabled": False}]):
+            with self.subTest(repos):
+                broker_obj = self.broker(repos)
+                broker_obj.startup()
+                broker_obj.run(max_cycles=1)
+                self.assertEqual([c for c in self.executor.calls if c[0] == "sweep"],
+                                 [("sweep", "jitpool-s1"), ("sweep", "jitpool-s2")])
+                self.assertTrue(any("serving no repositories" in ln for ln in self.logs))
+
+    def test_runner_with_a_job_is_kept_until_it_is_done(self):
+        broker_obj = self.broker([])
+        self.executor.workers = [True, False]  # slot 1 runs a job of a repo that was taken off the list
+        broker_obj.startup()
+        self.assertEqual([c for c in self.executor.calls if c[0] == "sweep"], [("sweep", "jitpool-s2")])
+        self.executor.workers = [True, False]
+        broker_obj.poll_once()
+        self.assertNotIn("down", [c[0] for c in self.executor.calls])
+        broker_obj.poll_once()
+        self.assertIn(("down", "jitpool-s1"), self.executor.calls)
+        self.assertFalse(broker_obj.slots[0].busy)
+
+
+class TestWipe(unittest.TestCase):
+    def test_failed_wipe_takes_the_slot_out_of_use_until_it_works(self):
+        logs = []
+        broken = {"jitpool-s1"}
+
+        class BrokenWipeExecutor(FakeExecutor):
+            def wipe_workspaces(self, slot):
+                if slot.project in broken:
+                    raise broker.BrokerError("rm: cannot remove 'x'")
+                super().wipe_workspaces(slot)
+
+        jobs = [job(1001, ["self-hosted", "app-one-ci"], "2026-01-01T00:00:00Z")]
+        jobs[0]["never_starts"] = True
+        with tempfile.TemporaryDirectory() as tmp:
+            broker_obj, github, _executor = make_broker(tmp, fixture_with(jobs), logs=logs)
+            executor = broker_obj.executor = BrokenWipeExecutor(logfn=logs.append)
+            broker_obj.startup()
+            self.assertTrue(broker_obj.poll_once())
+            for thread in broker_obj._threads:
+                thread.join(10)
+            self.assertTrue(any("jitpool-s1: could not empty the workspace and /tmp (rm: cannot remove 'x')" in ln
+                                for ln in logs))
+            self.assertEqual(github.jit_calls, [])  # no runner registered for the failed slot
+            self.assertTrue(broker_obj.poll_once())
+            for thread in broker_obj._threads:
+                thread.join(10)
+            self.assertEqual([c[1] for c in executor.calls if c[0] == "up"], ["jitpool-s2"])
+            self.assertTrue(broker_obj.slots[0].busy)
+            broken.clear()
+            broker_obj.poll_once()
+            wait_idle(broker_obj)
+            self.assertTrue(any("jitpool-s1: wipe works again" in ln for ln in logs))
+
+    @unittest.skipUnless(os.environ.get("RUNNER_IMAGE"), "needs Docker and RUNNER_IMAGE")
+    def test_real_wipe_leaves_only_the_tool_cache(self):
+        image = os.environ["RUNNER_IMAGE"]
+        slot = broker.Slot(index=1, project=f"wipetest-{os.getpid()}")
+        volumes = ["-v", f"{slot.project}_runner-state:/srv/runner", "-v", f"{slot.project}_pool-tmp:/tmp"]
+
+        def sh(script, *options):
+            return subprocess.run(["docker", "run", "--rm", *options, "--entrypoint", "sh", *volumes, image,
+                                   "-c", script], check=True, capture_output=True, text=True).stdout
+
+        self.addCleanup(subprocess.run, ["docker", "volume", "rm", f"{slot.project}_runner-state",
+                                         f"{slot.project}_pool-tmp"], capture_output=True)
+        sh("mkdir -p /srv/runner/work/_tool/node /srv/runner/work/app/locked && touch /tmp/left "
+           "/srv/runner/work/app/locked/file && chmod 555 /srv/runner/work/app/locked")
+        sh("touch /tmp/left-by-root", "--user", "0")
+        broker.RealExecutor(image).wipe_workspaces(slot)
+        self.assertEqual(sh("cd /srv/runner/work && find . /tmp -mindepth 1"), "./_tool\n./_tool/node\n")
+        sh("touch /tmp/new /srv/runner/work/new")  # the next job can write to both
 
 
 class TestConfig(unittest.TestCase):
