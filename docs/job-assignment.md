@@ -164,4 +164,5 @@ If GitHub can't list a repository's runners, for example because the App was rem
 check decides alone. The other repositories are served as usual.
 
 A restarted broker leaves busy runners from before the restart alone. Each keeps its slot, and counts
-against the caps, until it is idle.
+against the caps, until it is idle. If its repository can't be read at that start, it doesn't count against
+the repository's own `max_concurrent`.

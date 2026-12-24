@@ -249,6 +249,12 @@ def wait_idle(broker, timeout=10):
     raise AssertionError("broker never went idle")
 
 
+def downs_after_up(executor):
+    """Projects torn down since a pair was started (every start begins with a down)."""
+    kinds = [c[0] for c in executor.calls]
+    return [c[1] for c in executor.calls[kinds.index("up"):] if c[0] == "down"]
+
+
 class TestAssignmentLifecycle(unittest.TestCase):
     def test_happy_path_wipe_up_down_and_no_secret_in_logs(self):
         logs = []
@@ -260,7 +266,7 @@ class TestAssignmentLifecycle(unittest.TestCase):
             wait_idle(broker_obj)
             kinds = [c[0] for c in executor.calls]
             self.assertEqual(kinds[:4], ["sweep", "volume-rm", "sweep", "volume-rm"])  # startup, both slots
-            self.assertEqual(kinds[4:], ["wipe", "up", "down", "volume-rm"])          # one assignment
+            self.assertEqual(kinds[4:], ["down", "wipe", "up", "down", "volume-rm"])  # one assignment
             self.assertEqual([c[1] for c in executor.calls if c[0] == "volume-rm"],
                              ["jitpool-s1_docker-data", "jitpool-s2_docker-data", "jitpool-s1_docker-data"])
             self.assertEqual(len(github.jit_calls), 1)
@@ -359,7 +365,8 @@ class RecordingExecutor(FakeExecutor):
         self.down_runner_calls = []
 
     def down_pair(self, slot):
-        self.down_runner_calls.append(self.github.runner_calls)
+        if any(c[0] == "up" for c in self.calls):  # not the cleanup before the job
+            self.down_runner_calls.append(self.github.runner_calls)
         super().down_pair(slot)
 
 
@@ -1065,7 +1072,7 @@ class TestPrivateOnly(unittest.TestCase):
 
     def assert_runner_stays(self):
         time.sleep(0.2)
-        self.assertNotIn("down", [c[0] for c in self.executor.calls])
+        self.assertEqual(downs_after_up(self.executor), [])
 
     def finish_runner(self):
         self.executor.states = ["exited"]
@@ -1116,7 +1123,7 @@ class TestPrivateOnly(unittest.TestCase):
         wait_idle(self.broker)
         self.assertEqual(self.github.deleted_runners, [7])
         self.assertTrue(self.logged("done (not-private)"))
-        self.assertIn("down", [c[0] for c in self.executor.calls])
+        self.assertEqual(downs_after_up(self.executor), ["jitpool-s1"])
         self.assertFalse(self.broker.poll_once())
 
     def test_runner_with_a_job_finishes_when_repo_turns_public(self):
@@ -1247,6 +1254,45 @@ class TestSlotCleanup(unittest.TestCase):
         self.assertTrue(broker_obj.slots[0].busy)
 
 
+    def test_slot_is_not_reused_until_its_old_pair_is_gone(self):
+        class StuckPairExecutor(FakeExecutor):
+            stuck = False
+
+            def up_pair(self, slot):
+                super().up_pair(slot)
+                self.stuck = self.stuck or slot.index == 1
+
+            def down_pair(self, slot):
+                if self.stuck and slot.index == 1:
+                    raise broker.BrokerError("daemon error")
+                super().down_pair(slot)
+
+        logs = []
+        waiting = job(1001, ["self-hosted", "app-one-ci"], "2026-01-01T00:00:00Z")
+        waiting["never_starts"] = True
+        with tempfile.TemporaryDirectory() as tmp:
+            broker_obj, github, _executor = make_broker(tmp, fixture_with([waiting]), logs=logs)
+            executor = broker_obj.executor = StuckPairExecutor(states=["exited"], logfn=logs.append)
+            broker_obj.startup()
+            for _ in range(3):  # runs in slot 1, finds it stuck, runs in slot 2
+                self.assertTrue(broker_obj.poll_once())
+                for thread in broker_obj._threads:
+                    thread.join(10)
+            self.assertEqual([c[1] for c in executor.calls if c[0] == "up"], ["jitpool-s1", "jitpool-s2"])
+            self.assertTrue(any("jitpool-s1: could not remove old containers" in ln and "daemon error" in ln
+                                for ln in logs))
+            github.fixture["repos"][APP]["jobs"] = []
+            executor.stuck = False
+            executor.calls.clear()
+            github.runners_by_repo = {APP: [{"name": "jitpool-s1-app-one-1-j9", "busy": True}]}
+            broker_obj.poll_once()  # the old runner got a job in the meantime
+            self.assertEqual(executor.calls, [])
+            github.runners_by_repo = {}
+            broker_obj.poll_once()
+            self.assertEqual([c[:2] for c in executor.calls], [("down", "jitpool-s1"), ("wipe", "jitpool-s1")])
+            self.assertFalse(broker_obj.slots[0].busy)
+
+
 class TestUnreadableRepo(unittest.TestCase):
     """One listed repository answers 404; the others are still served."""
 
@@ -1292,6 +1338,14 @@ class TestUnreadableRepo(unittest.TestCase):
         for line in about_it:
             self.assertIn("HTTP 404", line)
 
+    def test_new_http_status_is_logged_at_once(self):
+        with mock.patch.object(broker, "PRIVATE_RECHECK", 0):
+            for status in (500, 500, 404, 404):
+                error = broker.GitHubError(f"HTTP {status} request {time.monotonic()}", status)
+                with mock.patch.object(self.broker.github, "repo_is_private", side_effect=error):
+                    self.broker._is_private("example-owner/gone")
+        self.assertEqual([ln.split("HTTP ")[1][:3] for ln in self.logs], ["500", "404"])
+
     def test_its_running_job_is_kept(self):
         self.executor.workers = [True, False]  # slot 1 has a job
         self.broker.startup()
@@ -1319,10 +1373,10 @@ class TestUnreadableRepo(unittest.TestCase):
         self.executor.workers = [True]  # it has a job, whatever GitHub says
         self.broker.config.idle_timeout = 0
         time.sleep(0.2)
-        self.assertEqual(self.calls("down"), [])
+        self.assertEqual(downs_after_up(self.executor), [])
         self.executor.workers = [False]
         wait_idle(self.broker)
-        self.assertEqual(self.calls("down"), ["jitpool-s1"])
+        self.assertEqual(downs_after_up(self.executor), ["jitpool-s1"])
         self.assertEqual(sum("status check failed" in ln for ln in self.logs), 1)
 
 
@@ -1346,7 +1400,7 @@ class TestWipe(unittest.TestCase):
             self.assertTrue(broker_obj.poll_once())
             for thread in broker_obj._threads:
                 thread.join(10)
-            self.assertTrue(any("jitpool-s1: could not empty the workspace and /tmp (rm: cannot remove 'x')" in ln
+            self.assertTrue(any("jitpool-s1: could not remove old containers or empty the workspace and /tmp (rm: cannot remove 'x')" in ln
                                 for ln in logs))
             self.assertEqual(github.jit_calls, [])  # no runner registered for the failed slot
             self.assertTrue(broker_obj.poll_once())
@@ -1357,7 +1411,7 @@ class TestWipe(unittest.TestCase):
             broken.clear()
             broker_obj.poll_once()
             wait_idle(broker_obj)
-            self.assertTrue(any("jitpool-s1: wipe works again" in ln for ln in logs))
+            self.assertTrue(any("jitpool-s1: clean again" in ln for ln in logs))
 
     @unittest.skipUnless(os.environ.get("RUNNER_IMAGE"), "needs Docker and RUNNER_IMAGE")
     def test_real_wipe_leaves_only_the_tool_cache(self):

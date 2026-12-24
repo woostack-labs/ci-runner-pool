@@ -306,7 +306,9 @@ class Config:
 # --------------------------------------------------------------------------
 
 class GitHubError(BrokerError):
-    pass
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 class AppAuth:
@@ -339,7 +341,7 @@ class AppAuth:
                 detail = err.read().decode(errors="replace")[:200].strip()
             except Exception:
                 detail = ""
-            raise GitHubError(f"{method} {url}: HTTP {err.code} {detail}".rstrip()) from None
+            raise GitHubError(f"{method} {url}: HTTP {err.code} {detail}".rstrip(), err.code) from None
 
     def token(self, api_url):
         with self._lock:
@@ -400,7 +402,7 @@ class GitHub:
                 detail = err.read().decode(errors="replace")[:200].strip()
             except Exception:
                 detail = ""
-            raise GitHubError(f"{method} {path}: HTTP {err.code} {detail}".rstrip()) from None
+            raise GitHubError(f"{method} {path}: HTTP {err.code} {detail}".rstrip(), err.code) from None
 
     def repo_is_private(self, repo):
         return bool(self.request("GET", f"/repos/{repo}", cache=True).get("private"))
@@ -523,7 +525,7 @@ class Slot:
     busy: bool = False
     external: bool = False  # a previous broker's runner is still busy; do not touch this slot
     external_repo: str = ""  # repo of that busy runner; it counts against the repo's cap
-    wipe_failed: bool = False  # out of use (and busy) until a wipe works
+    cleanup_failed: bool = False  # out of use (and busy) until its cleanup works
 
     @property
     def runner_container(self):
@@ -675,7 +677,7 @@ class Broker:
         self.in_flight = {}                     # job_id -> (slot, repo_name)
         self._cooldown = {}                     # job_id -> monotonic time until which it is skipped
         self._private = {}                      # repo -> (monotonic time of the check, answer)
-        self._problems = {}                     # (repo or slot, what failed) -> monotonic time it was logged
+        self._problems = {}                     # (repo or slot, what failed) -> (monotonic time it was logged, HTTP status)
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._stopping = threading.Event()
@@ -772,12 +774,15 @@ class Broker:
         thread.start()
         return True
 
-    def _log_problem(self, name, what, message):
-        """Log a problem of a repo or slot when it starts, then once per
-        PROBLEM_LOG_INTERVAL until _problem_over, not on every poll."""
-        logged_at = self._problems.get((name, what))
-        if logged_at is None or time.monotonic() - logged_at >= PROBLEM_LOG_INTERVAL:
-            self._problems[name, what] = time.monotonic()
+    def _log_problem(self, name, what, message, err=None):
+        """Log a problem of a repo or slot when it starts or err's HTTP status
+        changes, then once per PROBLEM_LOG_INTERVAL until _problem_over, not
+        on every poll."""
+        status = getattr(err, "status", None)
+        logged_at, logged_status = self._problems.get((name, what), (None, None))
+        if logged_at is None or status != logged_status \
+                or time.monotonic() - logged_at >= PROBLEM_LOG_INTERVAL:
+            self._problems[name, what] = (time.monotonic(), status)
             self.log(f"{name}: {message}")
 
     def _problem_over(self, name, what):
@@ -799,14 +804,14 @@ class Broker:
         except Exception as err:
             private = None
             self._log_problem(repo, "check",
-                              f"cannot confirm that it is private ({err}); starting no runners for it")
+                              f"cannot confirm that it is private ({err}); starting no runners for it", err)
         self._private[repo] = (time.monotonic(), private)
         return private
 
     def poll_once(self):
         """Start at most one assignment (oldest eligible job)."""
         self._reap_external_slots()
-        self._retry_failed_wipes()
+        self._retry_failed_cleanups()
         slot = self._free_slot()
         if slot is None:
             return False
@@ -823,7 +828,7 @@ class Broker:
                 }
                 self._problem_over(repo_cfg.name, "poll")
             except Exception as err:  # one repo must not stall the others
-                self._log_problem(repo_cfg.name, "poll", f"poll failed: {err}")
+                self._log_problem(repo_cfg.name, "poll", f"poll failed: {err}", err)
         chosen = choose_job(jobs_by_repo, self.config.repos, total, by_repo,
                             in_flight_ids | self._cooling_job_ids(), self.config.max_concurrent)
         if chosen is None:
@@ -884,7 +889,7 @@ class Broker:
                 self._problem_over(repo_cfg.name, "runners")
             except Exception as err:  # one repo must not hold up the others
                 self._log_problem(repo_cfg.name, "runners", f"cannot list its runners ({err}); "
-                                  "going by the slots' containers")
+                                  "going by the slots' containers", err)
                 continue
             for record in records:
                 name = record.get("name", "")
@@ -917,18 +922,25 @@ class Broker:
                 slot.busy = False
             self.log(f"{slot.project}: previous runner finished; slot released")
 
-    def _retry_failed_wipes(self):
-        """Put a slot back in use once its wipe works again."""
+    def _clean_slot(self, slot):
+        """Remove what an earlier job left: containers, workspace and /tmp.
+        Raises if that fails. Only for a slot that _slot_busy says is idle."""
+        self.executor.down_pair(slot)
+        self.executor.wipe_workspaces(slot)
+
+    def _retry_failed_cleanups(self):
+        """Put a slot back in use once its cleanup works again."""
         for slot in self.slots:
-            if not slot.wipe_failed:
+            # An old runner that could not be removed may have got a job since.
+            if not slot.cleanup_failed or self._slot_busy_runner(slot):
                 continue
             try:
-                self.executor.wipe_workspaces(slot)
+                self._clean_slot(slot)
             except Exception:  # logged when the slot was taken out of use
                 continue
             with self._lock:
-                slot.wipe_failed = slot.busy = False
-            self.log(f"{slot.project}: wipe works again; slot back in use")
+                slot.cleanup_failed = slot.busy = False
+            self.log(f"{slot.project}: clean again; slot back in use")
 
     def _worker_running(self, slot):
         """True only when the executor positively sees a Runner.Worker."""
@@ -960,7 +972,7 @@ class Broker:
         runner_name = ""
         pair_started = False  # only tear down a pair this assignment actually started
         keep_external = False  # slot held by a runner we do not track: hand it to the reaper
-        wipe_failed = False
+        cleanup_failed = False
         try:
             # Re-check ownership, another runner may have it already.
             current = self.github.job_status(repo_cfg.name, job["id"])
@@ -982,12 +994,12 @@ class Broker:
                 outcome = "slot-externally-busy"
                 return
             try:
-                self.executor.wipe_workspaces(slot)
+                self._clean_slot(slot)
             except Exception as err:
-                self.log(f"{slot.project}: could not empty the workspace and /tmp ({err}); "
-                         "the slot takes no job until that works")
-                wipe_failed = True
-                outcome = "wipe-failed"
+                self.log(f"{slot.project}: could not remove old containers or empty the workspace and /tmp "
+                         f"({err}); the slot takes no job until that works")
+                cleanup_failed = True
+                outcome = "cleanup-failed"
                 return
             short = repo_cfg.name.split("/", 1)[1][:20]
             runner_name = f"jitpool-s{slot.index}-{short}-{int(time.time())}-j{job['id']}"[:64]
@@ -1042,7 +1054,7 @@ class Broker:
                 except Exception as err:
                     api_ok = False
                     self._log_problem(repo_cfg.name, runner_name,
-                                      f"runner {runner_name} status check failed (not tearing down): {err}")
+                                      f"runner {runner_name} status check failed (not tearing down): {err}", err)
                 state, _code = self.executor.runner_state(slot)
                 if state in ("exited", "dead", "missing"):
                     outcome = "finished" if got_job else "exited-no-job"
@@ -1122,8 +1134,8 @@ class Broker:
             self._problem_over(repo_cfg.name, runner_name)
             with self._lock:
                 self.in_flight.pop(self._in_flight_key(slot), None)
-                slot.busy = keep_external or wipe_failed
-                slot.wipe_failed = wipe_failed
+                slot.busy = keep_external or cleanup_failed
+                slot.cleanup_failed = cleanup_failed
                 if outcome == "idle-timeout" and self.config.idle_cooldown > 0:
                     self._cooldown[job["id"]] = time.monotonic() + self.config.idle_cooldown
             if outcome == "idle-timeout" and self.config.idle_cooldown > 0:
