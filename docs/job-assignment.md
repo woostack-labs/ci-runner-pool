@@ -135,14 +135,17 @@ setting `enabled` to `false`, because a broker also checks its disabled reposito
 hosts can use the same GitHub App.
 
 Brokers don't know about each other. If two hosts list the same repository, both can start a runner for the
-same job, and each applies the caps on its own.
+same job. While one host runs a job of that repository in its slot 1, the other also holds its own slot 1,
+even for other repositories, and counts that runner against its caps. The second host can then look stuck.
 
 To move a repository, remove it from the first host and
 [restart that broker](../broker/README.md#update-or-restart). Then add it on the second host and restart
 that one. Its jobs stay queued in between.
 
 Scale-set mode, which let several hosts share a repository, was removed. The last commit that has it is
-`19eeb90`. A broker whose `broker.json` still asks for it doesn't start.
+`19eeb90`. A broker whose `broker.json` still asks for it doesn't start. Scale sets stay registered on GitHub
+after the broker stops, and only the old code can delete them (`ScaleSetService.delete_scale_set`). Stop the
+old broker first: while it runs, it creates a deleted scale set again.
 
 ## When a slot pair is removed
 
