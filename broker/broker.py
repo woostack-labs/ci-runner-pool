@@ -878,7 +878,7 @@ class Broker:
             except Exception as err:
                 self.log(f"{slot.project}: cannot verify external runner state ({err}); leaving slot untouched")
                 continue
-            if busy_runner or self._worker_running(slot):
+            if busy_runner or self._may_have_job(slot):
                 continue
             try:
                 self.executor.down_pair(slot)
@@ -912,6 +912,16 @@ class Broker:
         except Exception as err:
             self.log(f"{slot.project}: worker check failed: {err}")
             return False
+
+    def _may_have_job(self, slot):
+        """True when the slot's runner has a Runner.Worker, and also when that
+        can't be checked while its container is running."""
+        try:
+            worker = self.executor.runner_has_worker(slot)
+            return self.executor.runner_state(slot)[0] == "running" if worker is None else worker
+        except Exception as err:
+            self.log(f"{slot.project}: worker check failed: {err}")
+            return True
 
     def _write_override(self, slot, encoded_jitconfig):
         content = ('services:\n  runner:\n    command: ["--jitconfig", '
@@ -1111,8 +1121,8 @@ class Broker:
             except Exception as err:
                 busy_runner = "unknown"
                 self.log(f"{slot.project}: cannot verify runner state at startup ({err}); not sweeping")
-            if not busy_runner and self._worker_running(slot):
-                # Running a job of a repo that is no longer in the config.
+            if not busy_runner and self._may_have_job(slot):
+                # Probably running a job of a repo that is no longer in the config.
                 busy_runner = slot.runner_container
             if busy_runner:
                 slot.external = True

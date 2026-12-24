@@ -11,7 +11,10 @@ contributors you would trust with that machine.
   jobs finish. This works only while the broker runs.
 - **Before you make a repository public**, remove it from `broker.json` and
   [restart the broker](../broker/README.md#update-or-restart), which removes its idle runners. This also
-  works for the last repository in the list. Remove any other self-hosted runner yourself.
+  works for the last repository in the list. Remove any other self-hosted runner yourself. Before you change
+  the visibility, wait for the `serving …` line, check that the log has no `startup sweep failed`, and check
+  that **Settings > Actions > Runners** shows no runner that is idle or active. An offline entry can remain
+  there for a while.
 - **Fork pull requests and `pull_request_target` workflows.** The broker doesn't check for either. Keep
   **Run workflows from fork pull requests** switched off in the repository's Actions settings.
 

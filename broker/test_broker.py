@@ -1186,6 +1186,18 @@ class TestNothingToServe(unittest.TestCase):
         self.assertIn(("down", "jitpool-s1"), self.executor.calls)
         self.assertFalse(broker_obj.slots[0].busy)
 
+    def test_running_runner_is_kept_while_its_worker_check_fails(self):
+        broker_obj = self.broker([])
+        self.executor.workers = [None]
+        self.executor.states = ["running", "exited"]  # slot 1, slot 2
+        broker_obj.startup()
+        self.assertEqual([c for c in self.executor.calls if c[0] == "sweep"], [("sweep", "jitpool-s2")])
+        self.executor.states = ["running", "exited"]
+        broker_obj.poll_once()
+        self.assertNotIn("down", [c[0] for c in self.executor.calls])
+        broker_obj.poll_once()
+        self.assertIn(("down", "jitpool-s1"), self.executor.calls)
+
 
 class TestWipe(unittest.TestCase):
     def test_failed_wipe_takes_the_slot_out_of_use_until_it_works(self):
