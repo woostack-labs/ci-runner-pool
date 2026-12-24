@@ -177,6 +177,9 @@ SYSTEM_LABELS = {"self-hosted", "linux", ARCH_LABEL.lower()}
 RUN_STATES = ("queued", "in_progress", "waiting", "pending")
 MODES = ("poll", "scaleset")
 RUN_LABEL_SEPARATOR = "--"      # "<repo label>--<run id>" binds a runner to one run
+# Events whose runs count for a priority_branch. An allowlist: GitHub also
+# reports that branch for events a pull request causes (workflow_run, issue_comment).
+PRIORITY_BRANCH_EVENTS = ("push", "workflow_dispatch")
 
 
 @dataclass
@@ -188,6 +191,7 @@ class RepoConfig:
     workflows: list = field(default_factory=list)  # path allowlist; empty = all workflows
     mode: str = ""                  # "" = Config.mode; per-repo override (poll|scaleset)
     priority_labels: list = field(default_factory=list)  # poll mode: served first, by runners carrying only them
+    priority_branch: str = ""       # poll mode: this branch's checks go before pull request checks
 
     def effective_mode(self, config):
         return self.mode or config.mode
@@ -210,6 +214,10 @@ class RepoConfig:
         if not wanted & priority or not wanted.issubset(SYSTEM_LABELS | priority):
             return []
         return [label for label in self.priority_labels if label.lower() in wanted]
+
+    def on_priority_branch(self, job):
+        return (bool(self.priority_branch) and job.get("branch") == self.priority_branch
+                and job.get("event") in PRIORITY_BRANCH_EVENTS)
 
     def run_labels_for(self, job):
         """The job's run labels ("<ordinary label>--<suffix>"), or [] when it
@@ -280,6 +288,7 @@ class Config:
                 workflows=[str(x) for x in entry.get("workflows", [])],
                 mode=str(entry.get("mode", "")).strip().lower(),
                 priority_labels=[str(x) for x in entry.get("priority_labels", [])],
+                priority_branch=str(entry.get("priority_branch", "")).strip(),
             ))
         if cfg.max_concurrent < 1 or cfg.slots < 1:
             raise BrokerError("max_concurrent and slots must be at least 1")
@@ -309,6 +318,10 @@ class Config:
                 raise BrokerError(
                     f"{repo_cfg.name}: priority_labels need poll mode; "
                     "set this repo's mode to poll or remove priority_labels")
+            if repo_cfg.enabled and repo_cfg.effective_mode(cfg) == "scaleset" and repo_cfg.priority_branch:
+                raise BrokerError(
+                    f"{repo_cfg.name}: priority_branch needs poll mode; "
+                    "set this repo's mode to poll or remove priority_branch")
             if {x.lower() for x in repo_cfg.priority_labels} & SYSTEM_LABELS:
                 raise BrokerError(f"{repo_cfg.name}: priority_labels cannot include self-hosted, "
                                   "Linux or the architecture label")
@@ -441,9 +454,10 @@ class GitHub:
         return found
 
     def queued_jobs(self, repo):
-        """Queued jobs of repo: [{id, name, labels, created_at}] (caller checks labels)."""
+        """Queued jobs of repo, with their run's workflow path, event and branch (caller checks labels)."""
         return [{"id": job["id"], "name": job.get("name", ""), "labels": job.get("labels", []),
-                 "created_at": job.get("created_at", ""), "workflow_path": run.get("path", "")}
+                 "created_at": job.get("created_at", ""), "workflow_path": run.get("path", ""),
+                 "event": run.get("event", ""), "branch": run.get("head_branch", "")}
                 for run, job in self._active_jobs(repo) if job.get("status") == "queued"]
 
     def generate_jitconfig(self, repo, name, labels, work_folder):
@@ -695,7 +709,8 @@ def choose_job(jobs_by_repo, repo_cfgs, running_total, running_by_repo, in_fligh
     """Oldest eligible queued job across enabled repos, honoring caps.
 
     Priority jobs (carrying one of their repo's priority_labels) go before
-    every other job, oldest first; the caps still apply to them.
+    every other job, then come jobs of their repo's priority_branch, oldest
+    first within each group; the caps still apply to them.
 
     jobs_by_repo: {repo_name: {"private": bool, "jobs": [...]}}
     Returns (RepoConfig, job) or None.
@@ -716,7 +731,7 @@ def choose_job(jobs_by_repo, repo_cfgs, running_total, running_by_repo, in_fligh
                 continue
             if repo_cfg.workflows and job.get("workflow_path") not in repo_cfg.workflows:
                 continue  # same label, excluded workflow (e.g. app-two production/release)
-            key = (0 if repo_cfg.priority_labels_for(job) else 1,
+            key = (0 if repo_cfg.priority_labels_for(job) else 1 if repo_cfg.on_priority_branch(job) else 2,
                    parse_ts(job["created_at"]) if job.get("created_at") else 0)
             if best is None or key < best[0]:
                 best = (key, repo_cfg, job)

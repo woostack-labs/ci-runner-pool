@@ -85,7 +85,7 @@ never uses a self-hosted runner and never uses `pull_request_target`.
 
 Every `poll_interval` seconds the broker lists queued/in-progress jobs per
 repo and picks the oldest eligible one (priority jobs first, see "Priority
-labels" below; label subset of the repo's labels, repo not public, workflow
+labels" and "Priority branch" below; label subset of the repo's labels, repo not public, workflow
 allowlist if configured, per-repo and global caps not reached, not already
 in flight here). Before starting, it re-checks the
 job: if another runner (for example an older persistent runner on the same
@@ -160,6 +160,36 @@ runs-on: [self-hosted, Linux, "app-one-ci--${{ github.run_id }}"]
   ignores these jobs, and so do persistent runners. Jobs on the plain label
   keep working as before, without an order guarantee.
 - Priority labels take no suffix.
+
+#### Priority branch (default-branch checks before pull request checks)
+
+A release often waits for the checks on the default branch. To run those
+before the checks of waiting pull requests (poll mode only):
+
+1. Switch the repo's workflows to run labels (see above). Without them the
+   broker still mints for the default-branch job first, but GitHub may give
+   that runner to a pull request job.
+2. Add `"priority_branch": "main"` (your default branch) to the repo in
+   `broker.json` on every host and restart the broker when no pool job is
+   running. Remove the line and restart to go back.
+3. Check with a real run on the branch. A misspelled name, or
+   `refs/heads/main` instead of `main`, has no effect and is not logged.
+
+The order is then: jobs on a priority label, jobs of the priority branch,
+everything else. Each group goes oldest first, across all repos, within the
+same caps. Running jobs are never stopped, so a default-branch job still
+waits for a free slot. While default-branch jobs keep arriving fast enough
+to fill the caps, everything else waits: pull request jobs, scheduled runs,
+and all jobs of repos without this setting, except jobs on a priority label.
+
+The broker takes the branch and event from GitHub's record of the run, not
+from the workflow. Only `push` and `workflow_dispatch` runs on that branch
+count. Scheduled runs don't, and neither do runs a pull request can cause on
+the default branch, such as `workflow_run` or `issue_comment`.
+
+Pull request runs don't count for this group. This is an ordering aid, not a
+security boundary: treat anyone who can push to the repo as able to get a run
+in front, for example by changing a workflow file.
 
 ### Scale-set mode
 
@@ -322,6 +352,8 @@ examples/   host integration examples (launchd LaunchAgent for macOS)
 - Scale sets are Public Preview (see above); poll mode is the fallback.
 - Priority labels are poll-mode only (a scale set advertises one label
   set); the broker refuses to start a scale-set repo with them.
+- `priority_branch` is poll-mode only; the broker refuses to start a
+  scale-set repo with it.
 - Run labels are poll-mode only for the same reason: a scale set never
   matches them, so a job using one would wait.
 - Workflow-path allowlists are poll-mode only and are a selection filter,
