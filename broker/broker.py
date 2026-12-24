@@ -6,9 +6,10 @@ global concurrency cap (and per-repo caps), mints a just-in-time (JIT) runner
 config per job via the GitHub API, and starts one slot PAIR per job on this
 host: a runner container (ci-runner-pool-runner:jit) sharing the network
 namespace of its own private Docker-in-Docker sidecar, so a job's `services:`
-containers answer on the runner's 127.0.0.1 and jobs never share a daemon,
-a port, or the host Docker socket. The sidecar is a nested daemon with its
-own data volume; job steps can never reach the host daemon or this broker.
+containers answer on the runner's 127.0.0.1 and jobs don't share a daemon or
+a port. This does not contain hostile code: the sidecar is privileged and the
+job controls it, so a job can break out and reach the host daemon and this
+broker. Serve only trusted private repos (docs/security.md).
 
 Authentication is a GitHub App: a short-lived RS256 JWT signed with the App
 private key (read from a secret file, never from the environment) is traded
@@ -174,6 +175,7 @@ def arch_label(machine=None):
 ARCH_LABEL = arch_label()
 SYSTEM_LABELS = {"self-hosted", "linux", ARCH_LABEL.lower()}
 RUN_STATES = ("queued", "in_progress", "waiting", "pending")
+PRIVATE_RECHECK = 60            # seconds an answer to "is this repo private?" is reused
 RUN_LABEL_SEPARATOR = "--"      # "<repo label>--<run id>" binds a runner to one run
 # Events whose runs count for a priority_branch. An allowlist: GitHub also
 # reports that branch for events a pull request causes (workflow_run, issue_comment).
@@ -289,8 +291,6 @@ class Config:
             raise BrokerError("max_concurrent and slots must be at least 1")
         if cfg.slots > cfg.max_concurrent:
             raise BrokerError("slots cannot exceed max_concurrent (raise the cap first)")
-        if not cfg.repos:
-            raise BrokerError("config lists no repos")
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,40}", cfg.slot_project_prefix):
             raise BrokerError(f"slot_project_prefix {cfg.slot_project_prefix!r} must be lowercase letters/digits/hyphens")
         for repo_cfg in cfg.repos:
@@ -366,7 +366,6 @@ class GitHub:
         self._open = opener or urllib.request.urlopen
         self._etags = {}
         self._etag_lock = threading.Lock()
-        self._private_cache = {}
 
     def request(self, method, path, body=None, cache=False):
         url = path if path.startswith("https://") else self.api_url + path
@@ -403,9 +402,7 @@ class GitHub:
             raise GitHubError(f"{method} {path}: HTTP {err.code} {detail}".rstrip()) from None
 
     def repo_is_private(self, repo):
-        if repo not in self._private_cache:
-            self._private_cache[repo] = bool(self.request("GET", f"/repos/{repo}", cache=True).get("private"))
-        return self._private_cache[repo]
+        return bool(self.request("GET", f"/repos/{repo}", cache=True).get("private"))
 
     def _active_jobs(self, repo):
         """(run, job) for every job of repo's unfinished runs. GitHub lists a
@@ -450,6 +447,10 @@ class GitHub:
                 break
             page += 1
         return runners
+
+    def delete_runner(self, repo, runner_id):
+        """Deregister a runner. GitHub refuses while the runner has a job."""
+        self.request("DELETE", f"/repos/{repo}/actions/runners/{runner_id}")
 
     def in_progress_jobs(self, repo):
         """In-progress jobs of repo: [{id, name, runner_name, status}]."""
@@ -521,6 +522,7 @@ class Slot:
     busy: bool = False
     external: bool = False  # a previous broker's runner is still busy on GitHub; do not touch this slot
     external_repo: str = ""  # repo of that busy runner; it counts against the repo's cap
+    wipe_failed: bool = False  # out of use (and busy) until a wipe works
 
     @property
     def runner_container(self):
@@ -529,6 +531,10 @@ class Slot:
     @property
     def state_volume(self):
         return f"{self.project}_runner-state"
+
+    @property
+    def tmp_volume(self):
+        return f"{self.project}_pool-tmp"
 
     @property
     def dind_volume(self):
@@ -552,22 +558,26 @@ class RealExecutor:
                               f"{detail[-1] if detail else 'exit ' + str(result.returncode)}")
         return result
 
-    def _compose(self, slot, *args, with_override=False):
+    def _compose(self, slot, *args, with_override=False, check=False):
         cmd = ["docker", "compose", "-p", slot.project, "-f", slot.compose_file]
         if with_override and slot.override_file:
             cmd += ["-f", slot.override_file]
-        return self._run(cmd + list(args), check=False)
+        return self._run(cmd + list(args), check=check)
 
     def sweep(self, slot):
         """Remove any containers a previous broker run left for this slot."""
-        self._compose(slot, "down", "--remove-orphans")
+        self._compose(slot, "down", "--remove-orphans", check=True)
 
     def wipe_workspaces(self, slot):
-        """Fresh workspaces for the next job; the tool cache (_tool) stays."""
-        script = ("find /srv/runner/work -mindepth 1 -maxdepth 1 ! -name _tool "
-                  "-exec rm -rf {} + 2>/dev/null; true")
-        self._run(["docker", "run", "--rm", "--entrypoint", "sh",
-                   "-v", f"{slot.state_volume}:/srv/runner", self.runner_image, "-c", script])
+        """Empty workspaces and /tmp for the next job; the tool cache (_tool)
+        stays. Runs as root, because jobs leave read-only folders and, through
+        their Docker daemon, root's files. Raises if anything can't be removed."""
+        script = ("set -e; if [ -d /srv/runner/work ]; then "
+                  "find -H /srv/runner/work -mindepth 1 -maxdepth 1 ! -name _tool -exec rm -rf {} +; fi; "
+                  "find /tmp -mindepth 1 -maxdepth 1 -exec rm -rf {} +")
+        self._run(["docker", "run", "--rm", "--user", "0", "--entrypoint", "sh",
+                   "-v", f"{slot.state_volume}:/srv/runner", "-v", f"{slot.tmp_volume}:/tmp",
+                   self.runner_image, "-c", script])
 
     def up_pair(self, slot):
         result = self._compose(slot, "up", "-d", with_override=True)
@@ -662,6 +672,7 @@ class Broker:
                       for i in range(config.slots)]
         self.in_flight = {}                     # job_id -> (slot, repo_name)
         self._cooldown = {}                     # job_id -> monotonic time until which it is skipped
+        self._private = {}                      # repo -> (monotonic time of the check, answer)
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._stopping = threading.Event()
@@ -758,9 +769,26 @@ class Broker:
         thread.start()
         return True
 
+    def _is_private(self, repo):
+        """GitHub's answer, at most PRIVATE_RECHECK seconds old: True, False,
+        or None if the check failed. Only True allows a new runner."""
+        checked_at, private = self._private.get(repo, (None, None))
+        if checked_at is not None and time.monotonic() - checked_at < PRIVATE_RECHECK:
+            return private
+        try:
+            private = self.github.repo_is_private(repo)
+            if not private:
+                self.log(f"{repo}: not private on GitHub; starting no runners for it")
+        except Exception as err:
+            private = None
+            self.log(f"{repo}: cannot confirm that it is private ({err}); starting no runners for it")
+        self._private[repo] = (time.monotonic(), private)
+        return private
+
     def poll_once(self):
         """Start at most one assignment (oldest eligible job)."""
         self._reap_external_slots()
+        self._retry_failed_wipes()
         slot = self._free_slot()
         if slot is None:
             return False
@@ -770,9 +798,10 @@ class Broker:
             if not repo_cfg.enabled:
                 continue
             try:
+                private = self._is_private(repo_cfg.name)
                 jobs_by_repo[repo_cfg.name] = {
-                    "private": self.github.repo_is_private(repo_cfg.name),
-                    "jobs": self.github.queued_jobs(repo_cfg.name),
+                    "private": private,
+                    "jobs": self.github.queued_jobs(repo_cfg.name) if private else [],
                 }
             except Exception as err:  # one repo must not stall the others
                 self.log(f"{repo_cfg.name}: poll failed: {err}")
@@ -849,7 +878,7 @@ class Broker:
             except Exception as err:
                 self.log(f"{slot.project}: cannot verify external runner state ({err}); leaving slot untouched")
                 continue
-            if busy_runner:
+            if busy_runner or self._may_have_job(slot):
                 continue
             try:
                 self.executor.down_pair(slot)
@@ -863,6 +892,19 @@ class Broker:
                 slot.busy = False
             self.log(f"{slot.project}: previous runner finished; slot released")
 
+    def _retry_failed_wipes(self):
+        """Put a slot back in use once its wipe works again."""
+        for slot in self.slots:
+            if not slot.wipe_failed:
+                continue
+            try:
+                self.executor.wipe_workspaces(slot)
+            except Exception:  # logged when the slot was taken out of use
+                continue
+            with self._lock:
+                slot.wipe_failed = slot.busy = False
+            self.log(f"{slot.project}: wipe works again; slot back in use")
+
     def _worker_running(self, slot):
         """True only when the executor positively sees a Runner.Worker."""
         try:
@@ -870,6 +912,16 @@ class Broker:
         except Exception as err:
             self.log(f"{slot.project}: worker check failed: {err}")
             return False
+
+    def _may_have_job(self, slot):
+        """True when the slot's runner has a Runner.Worker, and also when that
+        can't be checked while its container is running."""
+        try:
+            worker = self.executor.runner_has_worker(slot)
+            return self.executor.runner_state(slot)[0] == "running" if worker is None else worker
+        except Exception as err:
+            self.log(f"{slot.project}: worker check failed: {err}")
+            return True
 
     def _write_override(self, slot, encoded_jitconfig):
         content = ('services:\n  runner:\n    command: ["--jitconfig", '
@@ -883,6 +935,7 @@ class Broker:
         runner_name = ""
         pair_started = False  # only tear down a pair this assignment actually started
         keep_external = False  # slot held by a runner we do not track: hand it to the reaper
+        wipe_failed = False
         try:
             # Re-check ownership, another runner may have it already.
             current = self.github.job_status(repo_cfg.name, job["id"])
@@ -908,11 +961,18 @@ class Broker:
                 keep_external = True
                 outcome = "slot-externally-busy"
                 return
+            try:
+                self.executor.wipe_workspaces(slot)
+            except Exception as err:
+                self.log(f"{slot.project}: could not empty the workspace and /tmp ({err}); "
+                         "the slot takes no job until that works")
+                wipe_failed = True
+                outcome = "wipe-failed"
+                return
             short = repo_cfg.name.split("/", 1)[1][:20]
             runner_name = f"jitpool-s{slot.index}-{short}-{int(time.time())}-j{job['id']}"[:64]
             jit = self.github.generate_jitconfig(repo_cfg.name, runner_name,
                                                  self._runner_labels(repo_cfg, job), "/srv/runner/work")
-            self.executor.wipe_workspaces(slot)
             self._write_override(slot, jit["encoded_jit_config"])
             self.executor.up_pair(slot)
             pair_started = True
@@ -991,6 +1051,16 @@ class Broker:
                                 time.monotonic() - started_at >= self.config.lost_race_grace:
                             outcome = "lost-race"
                             break
+                # A repo that is no longer private: remove a runner that still
+                # waits for a job. GitHub refuses if it has just got one.
+                if api_ok and record and not got_job and self._is_private(repo_cfg.name) is False \
+                        and not self._worker_running(slot):
+                    try:
+                        self.github.delete_runner(repo_cfg.name, record["id"])
+                        outcome = "not-private"
+                        break
+                    except Exception as err:
+                        self.log(f"{repo_cfg.name}: could not remove waiting runner {runner_name}: {err}")
                 # Idle teardown: only when GitHub currently reports the runner
                 # not busy, no adopted job is tracked, the runner has been
                 # idle (or never busy) for the full idle timeout, and no
@@ -1026,7 +1096,8 @@ class Broker:
                     pass
             with self._lock:
                 self.in_flight.pop(self._in_flight_key(slot), None)
-                slot.busy = keep_external
+                slot.busy = keep_external or wipe_failed
+                slot.wipe_failed = wipe_failed
                 if outcome == "idle-timeout" and self.config.idle_cooldown > 0:
                     self._cooldown[job["id"]] = time.monotonic() + self.config.idle_cooldown
             if outcome == "idle-timeout" and self.config.idle_cooldown > 0:
@@ -1050,12 +1121,15 @@ class Broker:
             except Exception as err:
                 busy_runner = "unknown"
                 self.log(f"{slot.project}: cannot verify runner state at startup ({err}); not sweeping")
+            if not busy_runner and self._may_have_job(slot):
+                # Probably running a job of a repo that is no longer in the config.
+                busy_runner = slot.runner_container
             if busy_runner:
                 slot.external = True
                 slot.external_repo = busy_repo or ""
                 with self._lock:
                     slot.busy = True
-                self.log(f"{slot.project}: runner {busy_runner} still busy on GitHub; leaving pair untouched"
+                self.log(f"{slot.project}: runner {busy_runner} still busy; leaving pair untouched"
                          + (f" (counts against {busy_repo}'s cap)" if busy_repo else ""))
                 continue
             try:
@@ -1064,7 +1138,7 @@ class Broker:
             except Exception as err:
                 self.log(f"{slot.project}: startup sweep failed: {err}")
         enabled = [r.name for r in self.config.repos if r.enabled]
-        self.log(f"serving {', '.join(enabled)}; slots={self.config.slots} "
+        self.log(f"serving {', '.join(enabled) or 'no repositories'}; slots={self.config.slots} "
                  f"max_concurrent={self.config.max_concurrent} arch={ARCH_LABEL}")
 
     def run(self, max_cycles=None):
@@ -1099,6 +1173,7 @@ class FakeGitHub:
     def __init__(self, fixture):
         self.fixture = fixture
         self.jit_calls = []
+        self.deleted_runners = []
         self._status_polls = {}
 
     def repo_is_private(self, repo):
@@ -1113,6 +1188,9 @@ class FakeGitHub:
 
     def runners(self, repo):
         return list(getattr(self, "runners_by_repo", {}).get(repo, []))
+
+    def delete_runner(self, repo, runner_id):
+        self.deleted_runners.append(runner_id)
 
     def in_progress_jobs(self, repo):
         return list(getattr(self, "in_progress_by_repo", {}).get(repo, []))

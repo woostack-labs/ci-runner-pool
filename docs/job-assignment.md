@@ -150,7 +150,8 @@ old broker first: while it runs, it creates a deleted scale set again.
 ## When a slot pair is removed
 
 The broker removes a pair when its runner exits, when the job it took completes, or when the runner has
-had no job for `idle_timeout`. It also does so when another runner took the picked job and this one is idle.
+had no job for `idle_timeout`. It also does so when another runner took the picked job and this one is idle,
+or when the repository is no longer private and the runner still waits for a job.
 
 **It never removes a pair while GitHub reports the runner busy**, whichever job it took. An early version
 did, and interrupted a production release. GitHub's busy flag lags by seconds, so two more checks apply:

@@ -65,7 +65,7 @@ real files on the host only.
 | `idle_timeout` | `240` | Seconds a runner may go without a job before it is removed. |
 | `idle_cooldown` | `600` | Seconds a job is skipped after its runner hit `idle_timeout`. `0` turns this off. |
 | `lost_race_grace` | `60` | Seconds a runner must have existed before it can be removed because another runner took its job. |
-| `runner_image` | `ci-runner-pool-runner:jit` | Image used to wipe workspaces. Keep it equal to the runner image in `slot.compose.template.yaml`. |
+| `runner_image` | `ci-runner-pool-runner:jit` | Image used to empty workspaces and `/tmp`. Keep it equal to the runner image in `slot.compose.template.yaml`. |
 
 Each entry in `repos`:
 
@@ -89,7 +89,7 @@ docker compose logs -f broker
 Startup is done when the log shows `serving <repos>; slots=… max_concurrent=… arch=…`.
 
 At startup the broker removes slot containers left by an earlier one, except those whose runner is still
-busy.
+busy. It does this even when `repos` is empty.
 
 ## Update or restart
 
@@ -147,6 +147,8 @@ Use cron on macOS and Linux. On Windows, put the commands in a script and schedu
 | `took a different job` | Normal with shared labels. The broker follows that job to its end. |
 | `done (lost-race)` | Another runner took the job, and this one was idle. Normal while a [persistent runner](../docs/job-assignment.md#which-job-goes-next) serves the same repository. |
 | `got no runner within the idle timeout` | GitHub listed the job as queued but didn't hand it out, for example because of `max-parallel` in a matrix. The broker tries again after `idle_cooldown`. |
+| `not private on GitHub`, `cannot confirm that it is private` | The repository gets no runner. The broker asks again every minute. If the check keeps failing, see whether the App still covers the repository. |
+| `could not empty the workspace and /tmp` | The slot takes no job. The broker keeps trying and logs `wipe works again`. The reason is in the same line. |
 | The host's disk fills up | See [Disk space](#disk-space). |
 
 ## Tests
@@ -156,4 +158,5 @@ python3 -m unittest test_broker
 python3 broker.py --config broker.example.json --dry-run --fixture fake-fixture.json
 ```
 
-Both use a fake GitHub and need no Docker or network.
+Both use a fake GitHub and need no Docker or network. One test is skipped: it empties real volumes and needs
+Docker. CI runs it. To run it yourself, set `RUNNER_IMAGE=ci-runner-pool-runner:jit` for the first command.

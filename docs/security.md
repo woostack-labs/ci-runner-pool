@@ -5,9 +5,16 @@ contributors you would trust with that machine.
 
 ## What never to serve
 
-- **Public repositories.** The broker skips them, but it asks GitHub only once per repository. Before you
-  make a repository public, remove it from `broker.json` and restart the broker, remove any other
-  self-hosted runner, and check that **Settings > Actions > Runners** lists none.
+- **Public repositories.** The broker starts runners only for repositories that GitHub says are private,
+  and asks again every minute. If the answer is no, it also removes that repository's runners that are still
+  waiting for a job. If the check fails, it only starts no new ones. The log gives the reason, and running
+  jobs finish. This works only while the broker runs.
+- **Before you make a repository public**, remove it from `broker.json` and
+  [restart the broker](../broker/README.md#update-or-restart), which removes its idle runners. This also
+  works for the last repository in the list. Remove any other self-hosted runner yourself. Before you change
+  the visibility, wait for the `serving …` line, check that the log has no `startup sweep failed`, and check
+  that **Settings > Actions > Runners** shows no runner that is idle or active. An offline entry can remain
+  there for a while.
 - **Fork pull requests and `pull_request_target` workflows.** The broker doesn't check for either. Keep
   **Run workflows from fork pull requests** switched off in the repository's Actions settings.
 
@@ -30,10 +37,11 @@ Slots keep well-behaved jobs apart. They don't contain hostile code.
 ## What stays between jobs
 
 Each job gets a new runner, registered for one repository and one job, and a new Docker daemon. The broker
-wipes the slot's workspaces before each job and deletes the daemon's data afterwards. That deletion is
-best-effort: if it fails, the data stays for the slot's next job, and the log may not say so.
+empties the slot's workspace and `/tmp` before each job. If that fails, the slot takes no job until it works
+again, and the log says why. The daemon's data is deleted after each job. That deletion is best-effort: if
+it fails, the data stays for the slot's next job, and the log may not say so.
 
-**The slot's caches and `/tmp` stay**, and the next job there can come from another repository. The caches
+**The slot's caches stay**, and the next job there can come from another repository. The caches
 are the tool cache, package stores, browsers and Go caches. A job can read or change what an earlier job
 left, so don't write secrets there, and don't pool repositories that shouldn't affect each other.
 
