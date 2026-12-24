@@ -36,7 +36,6 @@ import sys
 import threading
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
@@ -175,7 +174,6 @@ def arch_label(machine=None):
 ARCH_LABEL = arch_label()
 SYSTEM_LABELS = {"self-hosted", "linux", ARCH_LABEL.lower()}
 RUN_STATES = ("queued", "in_progress", "waiting", "pending")
-MODES = ("poll", "scaleset")
 RUN_LABEL_SEPARATOR = "--"      # "<repo label>--<run id>" binds a runner to one run
 # Events whose runs count for a priority_branch. An allowlist: GitHub also
 # reports that branch for events a pull request causes (workflow_run, issue_comment).
@@ -189,12 +187,8 @@ class RepoConfig:
     enabled: bool = True
     max_concurrent: int = 1
     workflows: list = field(default_factory=list)  # path allowlist; empty = all workflows
-    mode: str = ""                  # "" = Config.mode; per-repo override (poll|scaleset)
-    priority_labels: list = field(default_factory=list)  # poll mode: served first, by runners carrying only them
-    priority_branch: str = ""       # poll mode: this branch's checks go before pull request checks
-
-    def effective_mode(self, config):
-        return self.mode or config.mode
+    priority_labels: list = field(default_factory=list)  # served first, by runners carrying only them
+    priority_branch: str = ""       # this branch's checks go before pull request checks
 
     def _priority_set(self):
         return {label.lower() for label in self.priority_labels}
@@ -249,8 +243,6 @@ class Config:
     slot_dir: str = "/app/slots"                     # rendered per-slot compose files live here
     template_file: str = "slot.compose.template.yaml"
     runner_image: str = "ci-runner-pool-runner:jit"
-    mode: str = "poll"                               # poll (default) or scaleset
-    host_id: str = "pool1"                           # unique per host; names scale sets/runners
     slot_project_prefix: str = "jitpool"             # compose project prefix per slot (jitpool-s1...)
                                                      # set per broker instance when two brokers share one host
 
@@ -261,6 +253,12 @@ class Config:
                 raw = json.load(handle)
         except (OSError, ValueError) as err:
             raise BrokerError(f"cannot read config {path}: {err}") from None
+        for where, entry in [(path, raw)] + [(e["name"], e) for e in raw.get("repos", [])]:
+            mode = str(entry.get("mode", "poll")).strip().lower()
+            if mode not in ("", "poll"):
+                raise BrokerError(
+                    f"{where}: mode {mode!r} is not supported. Scale-set mode was removed and the broker "
+                    'only polls. Remove "mode" and list each repository on one host only')
         cfg = cls()
         cfg.app_id = str(raw.get("app_id", "")).strip()
         cfg.installation_id = str(raw.get("installation_id", "")).strip()
@@ -276,8 +274,6 @@ class Config:
         cfg.slot_dir = raw.get("slot_dir", cfg.slot_dir)
         cfg.template_file = raw.get("template_file", cfg.template_file)
         cfg.runner_image = raw.get("runner_image", cfg.runner_image)
-        cfg.mode = str(raw.get("mode", cfg.mode)).strip().lower() or "poll"
-        cfg.host_id = str(raw.get("host_id", cfg.host_id)).strip().lower()
         cfg.slot_project_prefix = str(raw.get("slot_project_prefix", cfg.slot_project_prefix)).strip().lower()
         for entry in raw.get("repos", []):
             cfg.repos.append(RepoConfig(
@@ -286,7 +282,6 @@ class Config:
                 enabled=bool(entry.get("enabled", True)),
                 max_concurrent=int(entry.get("max_concurrent", 1)),
                 workflows=[str(x) for x in entry.get("workflows", [])],
-                mode=str(entry.get("mode", "")).strip().lower(),
                 priority_labels=[str(x) for x in entry.get("priority_labels", [])],
                 priority_branch=str(entry.get("priority_branch", "")).strip(),
             ))
@@ -296,32 +291,9 @@ class Config:
             raise BrokerError("slots cannot exceed max_concurrent (raise the cap first)")
         if not cfg.repos:
             raise BrokerError("config lists no repos")
-        if cfg.mode not in MODES:
-            raise BrokerError(f"mode must be one of {MODES}, got {cfg.mode!r}")
-        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,40}", cfg.host_id):
-            raise BrokerError(f"host_id {cfg.host_id!r} must be lowercase letters/digits/hyphens")
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,40}", cfg.slot_project_prefix):
             raise BrokerError(f"slot_project_prefix {cfg.slot_project_prefix!r} must be lowercase letters/digits/hyphens")
         for repo_cfg in cfg.repos:
-            if repo_cfg.mode and repo_cfg.mode not in MODES:
-                raise BrokerError(f"{repo_cfg.name}: mode must be one of {MODES}")
-            if repo_cfg.enabled and repo_cfg.effective_mode(cfg) == "scaleset" and repo_cfg.workflows:
-                # GitHub assigns by label only; a workflow-path allowlist cannot
-                # be enforced for a scale set (the same label may serve several
-                # workflows). Keep such a repo in poll mode on every host.
-                raise BrokerError(
-                    f"{repo_cfg.name}: workflows allowlist cannot be enforced in scaleset mode; "
-                    "set this repo's mode to poll (on all hosts) or remove the allowlist")
-            if repo_cfg.enabled and repo_cfg.effective_mode(cfg) == "scaleset" and repo_cfg.priority_labels:
-                # A scale set advertises one label set; a priority runner needs
-                # its own, so priority labels are a poll-mode feature.
-                raise BrokerError(
-                    f"{repo_cfg.name}: priority_labels need poll mode; "
-                    "set this repo's mode to poll or remove priority_labels")
-            if repo_cfg.enabled and repo_cfg.effective_mode(cfg) == "scaleset" and repo_cfg.priority_branch:
-                raise BrokerError(
-                    f"{repo_cfg.name}: priority_branch needs poll mode; "
-                    "set this repo's mode to poll or remove priority_branch")
             if {x.lower() for x in repo_cfg.priority_labels} & SYSTEM_LABELS:
                 raise BrokerError(f"{repo_cfg.name}: priority_labels cannot include self-hosted, "
                                   "Linux or the architecture label")
@@ -333,9 +305,7 @@ class Config:
 # --------------------------------------------------------------------------
 
 class GitHubError(BrokerError):
-    def __init__(self, message, status=0):
-        super().__init__(message)
-        self.status = status
+    pass
 
 
 class AppAuth:
@@ -368,7 +338,7 @@ class AppAuth:
                 detail = err.read().decode(errors="replace")[:200].strip()
             except Exception:
                 detail = ""
-            raise GitHubError(f"{method} {url}: HTTP {err.code} {detail}".rstrip(), err.code) from None
+            raise GitHubError(f"{method} {url}: HTTP {err.code} {detail}".rstrip()) from None
 
     def token(self, api_url):
         with self._lock:
@@ -430,7 +400,7 @@ class GitHub:
                 detail = err.read().decode(errors="replace")[:200].strip()
             except Exception:
                 detail = ""
-            raise GitHubError(f"{method} {path}: HTTP {err.code} {detail}".rstrip(), err.code) from None
+            raise GitHubError(f"{method} {path}: HTTP {err.code} {detail}".rstrip()) from None
 
     def repo_is_private(self, repo):
         if repo not in self._private_cache:
@@ -487,215 +457,13 @@ class GitHub:
                  "runner_name": job.get("runner_name") or "", "status": job["status"]}
                 for _run, job in self._active_jobs(repo) if job.get("status") == "in_progress"]
 
-    def delete_runner(self, repo, runner_id):
-        try:
-            self.request("DELETE", f"/repos/{repo}/actions/runners/{runner_id}")
-        except GitHubError as err:
-            if err.status != 404:
-                raise
-
-
-# --------------------------------------------------------------------------
-# GitHub runner scale sets (Actions service protocol; see
-# github.com/actions/scaleset, whose README invites integrations in other
-# languages, and solo-runner, which measured this protocol against GitHub).
-# In scaleset mode GitHub assigns each job to exactly one host's scale set,
-# so any number of hosts can serve the same repos without duplicate runners.
-# --------------------------------------------------------------------------
-
-SCALESET_API_VERSION = "6.0-preview"
-SCALESET_POLL_TIMEOUT = 120     # the long poll is held about 50 s by GitHub
-ADMIN_TOKEN_MARGIN = 120        # renew the admin token this long before expiry
-ADMIN_TOKEN_FALLBACK = 600
-
-
-def _token_expiry(token):
-    try:
-        payload = token.split(".")[1]
-        payload += "=" * (-len(payload) % 4)
-        return float(json.loads(base64.urlsafe_b64decode(payload))["exp"])
-    except Exception:
-        return None
-
-
-def parse_scale_jobs(message):
-    """Job dicts batched in one scale-set queue message (body is JSON text)."""
-    if message.get("messageType") != "RunnerScaleSetJobMessages" or not message.get("body"):
-        return []
-    try:
-        jobs = json.loads(message["body"])
-    except ValueError:
-        return []
-    return [job for job in jobs if isinstance(job, dict)]
-
-
-def _web_url(api_url):
-    if api_url.rstrip("/") == "https://api.github.com":
-        return "https://github.com"
-    return api_url.rstrip("/").removesuffix("/api/v3")
-
-
-class ScaleSetService:
-    """Scale sets, sessions, messages and JIT configs of one repo."""
-
-    def __init__(self, github, repo, opener=None, clock=time.time):
-        self.github = github
-        self.repo = repo
-        self._open = opener or urllib.request.urlopen
-        self._clock = clock
-        self._lock = threading.Lock()
-        self._base = ""
-        self._admin = ""
-        self._admin_expires = 0.0
-
-    def _http(self, method, url, body=None, headers=None, timeout=30):
-        data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(url, data=data, method=method)
-        req.add_header("User-Agent", "jit-broker/0.1")
-        if data is not None:
-            req.add_header("Content-Type", "application/json")
-        for name, value in (headers or {}).items():
-            req.add_header(name, value)
-        try:
-            with self._open(req, timeout=timeout) as resp:
-                status, raw = getattr(resp, "status", 200), resp.read()
-        except urllib.error.HTTPError as err:
-            status, raw = err.code, err.read()
-        text = raw.decode("utf-8-sig", "replace") if raw else ""
-        try:
-            return status, (json.loads(text) if text else None)
-        except ValueError:
-            return status, text[:300]
-
-    def _connect(self):
-        reg = self.github.request("POST", f"/repos/{self.repo}/actions/runners/registration-token")
-        api = self.github.api_url
-        status, conn = 0, None
-        for attempt in range(4):
-            status, conn = self._http(
-                "POST", f"{api}/actions/runner-registration",
-                {"url": f"{_web_url(api)}/{self.repo}", "runner_event": "register"},
-                {"Authorization": f"RemoteAuth {reg['token']}"})
-            if status not in (401, 403) or attempt == 3:
-                break
-            time.sleep(2)
-        if not 200 <= status < 300 or not isinstance(conn, dict) or not conn.get("url") or not conn.get("token"):
-            raise GitHubError(f"{self.repo}: runner registration failed: HTTP {status}", status)
-        self._base = conn["url"].rstrip("/")
-        self._admin = conn["token"]
-        expiry = _token_expiry(self._admin)
-        self._admin_expires = expiry if expiry else self._clock() + ADMIN_TOKEN_FALLBACK
-
-    def _admin_token(self, renew=False):
-        with self._lock:
-            if renew or not self._admin or self._clock() > self._admin_expires - ADMIN_TOKEN_MARGIN:
-                self._connect()
-            return self._admin
-
-    def call(self, method, path, body=None, timeout=30, query=None):
-        token = self._admin_token()
-        params = dict(query or {}, **{"api-version": SCALESET_API_VERSION})
-        url = f"{self._base}/{path.lstrip('/')}?{urllib.parse.urlencode(params)}"
-        status, result = self._http(method, url, body, {"Authorization": f"Bearer {token}"}, timeout)
-        if status == 401:
-            token = self._admin_token(renew=True)
-            url = f"{self._base}/{path.lstrip('/')}?{urllib.parse.urlencode(params)}"
-            status, result = self._http(method, url, body, {"Authorization": f"Bearer {token}"}, timeout)
-        return status, result
-
-    def _expect(self, what, status, result, *ok):
-        if status not in ok:
-            detail = result.get("message") if isinstance(result, dict) else result
-            raise GitHubError(f"{self.repo}: {what}: HTTP {status} {detail or ''}".rstrip(), status)
-        return result
-
-    def find_scale_set(self, name):
-        status, result = self.call("GET", "_apis/runtime/runnerscalesets",
-                                   query={"runnerGroupId": 1, "name": name})
-        result = self._expect("list scale sets", status, result, 200) or {}
-        return next((i for i in result.get("value", []) if i.get("name") == name), None)
-
-    def ensure_scale_set(self, name, labels):
-        wanted = [{"name": label, "type": "System"} for label in labels]
-        existing = self.find_scale_set(name)
-        if existing is not None:
-            have = sorted(x.get("name", "").lower() for x in existing.get("labels", []))
-            if have == sorted(x.lower() for x in labels):
-                return existing
-            status, result = self.call("PATCH", f"_apis/runtime/runnerscalesets/{existing['id']}",
-                                       {"name": name, "labels": wanted})
-            return self._expect("update scale set", status, result, 200)
-        status, result = self.call("POST", "_apis/runtime/runnerscalesets", {
-            "name": name, "runnerGroupId": 1, "labels": wanted,
-            "RunnerSetting": {"disableUpdate": True}})
-        return self._expect("create scale set", status, result, 200)
-
-    def delete_scale_set(self, scale_set_id):
-        status, result = self.call("DELETE", f"_apis/runtime/runnerscalesets/{scale_set_id}")
-        self._expect("delete scale set", status, result, 204, 404)
-
-    def create_session(self, scale_set_id, owner):
-        status, result = self.call("POST", f"_apis/runtime/runnerscalesets/{scale_set_id}/sessions",
-                                   {"ownerName": owner})
-        return self._expect("create session", status, result, 200)
-
-    def delete_session(self, scale_set_id, session):
-        status, result = self.call(
-            "DELETE", f"_apis/runtime/runnerscalesets/{scale_set_id}/sessions/{session['sessionId']}")
-        self._expect("delete session", status, result, 204, 404)
-
-    def refresh_session(self, scale_set_id, session):
-        status, result = self.call(
-            "PATCH", f"_apis/runtime/runnerscalesets/{scale_set_id}/sessions/{session['sessionId']}")
-        return self._expect("refresh session", status, result, 200)
-
-    def get_message(self, session, last_id, capacity):
-        """One long poll: (message or None, session). Refreshes an expired
-        queue token once, returning the fresh session for the caller to keep."""
-        for attempt in range(2):
-            url = session["messageQueueUrl"]
-            if last_id is not None:
-                url += ("&" if "?" in url else "?") + f"lastMessageId={last_id}"
-            status, result = self._http("GET", url, headers={
-                "Authorization": f"Bearer {session['messageQueueAccessToken']}",
-                "Accept": f"application/json; api-version={SCALESET_API_VERSION}",
-                "X-ScaleSetMaxCapacity": str(max(0, capacity))}, timeout=SCALESET_POLL_TIMEOUT)
-            if status == 401 and attempt == 0:
-                session = self.refresh_session(session["runnerScaleSet"]["id"], session)
-                continue
-            if status == 202:
-                return None, session
-            return self._expect("get message", status, result, 200), session
-        raise GitHubError(f"{self.repo}: get message: queue token not accepted after refresh", 401)
-
-    def delete_message(self, session, message_id):
-        base, _, query = session["messageQueueUrl"].partition("?")
-        url = f"{base}/{message_id}" + (f"?{query}" if query else "")
-        status, result = self._http("DELETE", url,
-                                    headers={"Authorization": f"Bearer {session['messageQueueAccessToken']}"})
-        self._expect("delete message", status, result, 204, 404)
-
-    def jit_config(self, scale_set_id, name, work_folder):
-        status, result = self.call("POST", f"_apis/runtime/runnerscalesets/{scale_set_id}/generatejitconfig",
-                                   {"name": name, "workFolder": work_folder})
-        result = self._expect("generate JIT config", status, result, 200)
-        return {"runner": result["runner"], "encoded_jit_config": result["encodedJITConfig"]}
-
-    def remove_runner(self, runner_id):
-        status, result = self.call("DELETE", f"_apis/distributedtask/pools/0/agents/{runner_id}")
-        self._expect("remove runner", status, result, 200, 204, 404)
-
 
 # --------------------------------------------------------------------------
 # job selection (pure logic, unit-tested)
 # --------------------------------------------------------------------------
 
 def parse_ts(value):
-    # Accept fractional seconds (scale-set queueTime) by dropping the fraction.
-    text = (value or "").strip()
-    if "." in text:
-        text = text.split(".", 1)[0] + "Z"
-    return calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ"))
+    return calendar.timegm(time.strptime(value, "%Y-%m-%dT%H:%M:%SZ"))
 
 
 def job_is_eligible(job, repo_cfg):
@@ -884,144 +652,12 @@ class FakeExecutor:
 # broker core
 # --------------------------------------------------------------------------
 
-class ScaleSetListener:
-    """One repo's scale set on this host: long-polls for assignments.
-
-    GitHub assigns each job to exactly one scale set, so listeners on any
-    number of hosts never duplicate a runner for the same job. A job this
-    host does not start within about 5 minutes is taken back by GitHub and
-    reassigned (possibly to another host); that arrives as a JobCompleted
-    with result canceled for a job still in waiting, recorded here as lost.
-    """
-
-    def __init__(self, broker, repo_cfg, service):
-        self.broker = broker
-        self.repo_cfg = repo_cfg
-        self.service = service
-        self.scale_set = None
-        self.session = None
-        self.last_id = None
-        self.opened = False
-        self.waiting = {}      # job_id -> job dict from the assignment message
-        self.launched = set()  # job_ids handed to a slot but not yet started
-        self.running = set()   # job_ids a runner of ours has started
-        self.lost = set()      # assignments canceled before we started them
-        self.lock = threading.Lock()
-        self.stopping = threading.Event()
-        self.healthy_at = 0.0
-
-    def open(self):
-        config = self.broker.config
-        name = config.host_id
-        labels = self.broker._runner_labels(self.repo_cfg)
-        self.scale_set = self.service.ensure_scale_set(name, labels)
-        try:
-            self.session = self.service.create_session(self.scale_set["id"], name)
-        except GitHubError as err:
-            if err.status != 409 or self.opened:
-                raise
-            # A session from a crashed earlier broker on this host: the set is
-            # ours by name, so rebuild it.
-            self.broker.log(f"{self.repo_cfg.name}: stale scale-set session, recreating set {name}")
-            self.service.delete_scale_set(self.scale_set["id"])
-            self.scale_set = self.service.ensure_scale_set(name, labels)
-            self.session = self.service.create_session(self.scale_set["id"], name)
-        self.opened = True
-        self.last_id = None
-        with self.lock:
-            self.waiting.clear(); self.launched.clear(); self.running.clear(); self.lost.clear()
-        self.broker.log(f"{self.repo_cfg.name}: scale set {name} listening (id {self.scale_set['id']})")
-
-    def handle(self, message):
-        stats = message.get("statistics") or {}
-        with self.lock:
-            for job in parse_scale_jobs(message):
-                kind, job_id = job.get("messageType"), job.get("jobId")
-                if not job_id:
-                    continue
-                if kind == "JobAssigned":
-                    self.waiting[job_id] = job
-                    self.lost.discard(job_id)
-                elif kind == "JobStarted":
-                    self.waiting.pop(job_id, None)
-                    self.launched.discard(job_id)
-                    self.running.add(job_id)
-                elif kind == "JobCompleted":
-                    if job_id in self.waiting or job_id in self.launched:
-                        self.lost.add(job_id)
-                    self.waiting.pop(job_id, None)
-                    self.launched.discard(job_id)
-                    self.running.discard(job_id)
-            if stats.get("totalAssignedJobs", 1) == 0:
-                self.waiting.clear(); self.launched.clear(); self.running.clear()
-
-    def step(self):
-        """One long poll. Returns True if a message was handled."""
-        if self.session is None:
-            self.open()
-        message, self.session = self.service.get_message(
-            self.session, self.last_id, self.broker._capacity_for(self.repo_cfg))
-        self.healthy_at = time.monotonic()
-        if message is None:
-            return False
-        self.handle(message)
-        self.service.delete_message(self.session, message["messageId"])
-        self.last_id = message["messageId"]
-        self.broker._wake.set()
-        return True
-
-    def thread_main(self):
-        while not self.stopping.is_set() and not self.broker._stopping.is_set():
-            try:
-                if not self.step():
-                    self.stopping.wait(0.5)
-            except Exception as err:  # listener must survive transient API errors
-                if self.stopping.is_set() or self.broker._stopping.is_set():
-                    break
-                self.broker.log(f"{self.repo_cfg.name}: scale set listener: {err}; retrying")
-                if getattr(err, "status", 0) == 404:
-                    self.session = None
-                self.stopping.wait(self.broker.config.poll_interval)
-
-    def is_started(self, job_id):
-        with self.lock:
-            return job_id in self.running
-
-    def is_lost(self, job_id):
-        with self.lock:
-            return job_id in self.lost
-
-    def waiting_jobs(self):
-        with self.lock:
-            return [dict(job) for job in self.waiting.values()]
-
-    def pop_waiting(self, job_id):
-        """Move a job out of waiting at launch so it can never launch twice."""
-        with self.lock:
-            self.waiting.pop(job_id, None)
-            self.launched.add(job_id)
-
-    def close(self):
-        self.stopping.set()
-        try:
-            if self.session is not None and self.scale_set is not None:
-                self.service.delete_session(self.scale_set["id"], self.session)
-            if self.scale_set is not None:
-                self.service.delete_scale_set(self.scale_set["id"])
-        except Exception as err:
-            self.broker.log(f"{self.repo_cfg.name}: could not close scale set: {err}")
-
-
 class Broker:
-    def __init__(self, config, github, executor, logfn=log, scaleset_factory=None, listener_threads=True):
+    def __init__(self, config, github, executor, logfn=log):
         self.config = config
         self.github = github
         self.executor = executor
         self.log = logfn
-        self._scaleset_factory = scaleset_factory
-        self._listener_threads = listener_threads
-        self.listeners = {}                    # repo name -> ScaleSetListener
-        self._listener_threads_list = []
         self.slots = [Slot(index=i + 1, project=f"{config.slot_project_prefix}-s{i + 1}")
                       for i in range(config.slots)]
         self.in_flight = {}                     # job_id -> (slot, repo_name)
@@ -1111,87 +747,19 @@ class Broker:
         labels += [x for x in repo_cfg.labels if x.lower() not in excluded]
         return labels
 
-    def _capacity_for(self, repo_cfg):
-        """Capacity reported to GitHub: free slots here, capped per repo."""
-        with self._lock:
-            free = self.config.slots - sum(1 for s in self.slots if s.busy)
-            running_repo = sum(1 for _s, name in self.in_flight.values() if name == repo_cfg.name)
-            running_repo += sum(1 for s in self._external_slots() if s.external_repo == repo_cfg.name)
-        return max(0, min(free, repo_cfg.max_concurrent - running_repo))
-
-    def _launch(self, slot, repo_cfg, job, **hooks):
+    def _launch(self, slot, repo_cfg, job):
         with self._lock:
             if slot.busy or job["id"] in self.in_flight:
                 return False
             slot.busy = True
             self.in_flight[job["id"]] = (slot, repo_cfg.name)
-        thread = threading.Thread(target=self._run_assignment, args=(slot, repo_cfg, job),
-                                  kwargs=hooks, daemon=True)
+        thread = threading.Thread(target=self._run_assignment, args=(slot, repo_cfg, job), daemon=True)
         self._threads.append(thread)
         thread.start()
         return True
 
-    def _schedule_scaleset(self):
-        """Start runners for scale-set jobs GitHub assigned to this host."""
-        self._reap_external_slots()
-        started = 0
-        while True:
-            slot = self._free_slot()
-            if slot is None:
-                return started
-            total, by_repo, in_flight_ids = self._counts()
-            if total >= self.config.max_concurrent:
-                return started
-            best = None
-            for repo_cfg in self.config.repos:
-                if not repo_cfg.enabled or repo_cfg.effective_mode(self.config) != "scaleset":
-                    continue
-                if by_repo.get(repo_cfg.name, 0) >= repo_cfg.max_concurrent:
-                    continue
-                listener = self.listeners.get(repo_cfg.name)
-                if listener is None:
-                    continue
-                for job in listener.waiting_jobs():
-                    if job["jobId"] in in_flight_ids:
-                        continue
-                    try:
-                        key = parse_ts(job.get("queueTime", ""))
-                    except Exception:
-                        key = 0
-                    if best is None or key < best[0]:
-                        best = (key, repo_cfg, listener, job)
-            if best is None:
-                return started
-            _key, repo_cfg, listener, job = best
-            job_id = job["jobId"]
-
-            def mint(runner_name, _listener=listener):
-                jit = _listener.service.jit_config(_listener.scale_set["id"], runner_name, "/srv/runner/work")
-                return jit["encoded_jit_config"], jit["runner"]["id"]
-
-            def poll_job(_listener=listener, _job_id=job_id):
-                return _listener.is_started(_job_id), _listener.is_lost(_job_id)
-
-            def cleanup(_runner_id, _listener=listener):
-                try:
-                    _listener.service.remove_runner(_runner_id)
-                except Exception as err:
-                    self.log(f"{repo_cfg.name}: could not remove scale-set runner {_runner_id}: {err}")
-
-            short = repo_cfg.name.split("/", 1)[1][:20]
-            runner_name = (f"jitpool-{self.config.host_id}-s{slot.index}-{short}-"
-                           f"{int(time.time())}-j{job_id}")[:64]
-            job_dict = {"id": job_id, "name": job.get("name") or f"scale-set job {job_id}",
-                        "created_at": job.get("queueTime", ""), "workflow_path": ""}
-            if self._launch(slot, repo_cfg, job_dict, mint=mint, poll_job=poll_job,
-                            cleanup_runner=cleanup, runner_name_override=runner_name):
-                listener.pop_waiting(job_id)
-                started += 1
-            else:
-                return started
-
     def poll_once(self):
-        """Start at most one poll-mode assignment (oldest eligible job)."""
+        """Start at most one assignment (oldest eligible job)."""
         self._reap_external_slots()
         slot = self._free_slot()
         if slot is None:
@@ -1199,7 +767,7 @@ class Broker:
         total, by_repo, in_flight_ids = self._counts()
         jobs_by_repo = {}
         for repo_cfg in self.config.repos:
-            if not repo_cfg.enabled or repo_cfg.effective_mode(self.config) != "poll":
+            if not repo_cfg.enabled:
                 continue
             try:
                 jobs_by_repo[repo_cfg.name] = {
@@ -1261,16 +829,10 @@ class Broker:
         Checks every configured repo (even currently disabled ones): a
         runner from a previous broker incarnation may be mid-job there.
         Raises on API failure so callers can stay conservative."""
-        if self.config.slot_project_prefix != "jitpool":
-            # This instance's runners carry its host_id; other instances on
-            # the same host (different project prefix) are not ours to reap.
-            prefixes = (f"jitpool-{self.config.host_id}-s{slot.index}-",)
-        else:
-            prefixes = (f"jitpool-s{slot.index}-", f"jitpool-{self.config.host_id}-s{slot.index}-")
         for repo_cfg in self.config.repos:
             for record in self.github.runners(repo_cfg.name):
                 name = record.get("name", "")
-                if record.get("busy") and name.startswith(prefixes):
+                if record.get("busy") and name.startswith(f"jitpool-s{slot.index}-"):
                     return name, repo_cfg.name
         return None, None
 
@@ -1315,21 +877,18 @@ class Broker:
         with open(slot.override_file, "w", encoding="utf-8") as handle:
             handle.write(content)
 
-    def _run_assignment(self, slot, repo_cfg, job, mint=None, poll_job=None,
-                        cleanup_runner=None, runner_name_override=""):
+    def _run_assignment(self, slot, repo_cfg, job):
         started_at = time.monotonic()
         outcome = "failed"
         runner_name = ""
-        cleanup_id = None
         pair_started = False  # only tear down a pair this assignment actually started
         keep_external = False  # slot held by a runner we do not track: hand it to the reaper
         try:
-            if mint is None:
-                # Poll mode: re-check ownership, another runner may have it already.
-                current = self.github.job_status(repo_cfg.name, job["id"])
-                if current["runner_name"] and current["status"] != "queued":
-                    self.log(f"{repo_cfg.name}: job {job['id']} already taken by another runner; skipping")
-                    return
+            # Re-check ownership, another runner may have it already.
+            current = self.github.job_status(repo_cfg.name, job["id"])
+            if current["runner_name"] and current["status"] != "queued":
+                self.log(f"{repo_cfg.name}: job {job['id']} already taken by another runner; skipping")
+                return
             # Never wipe/replace a slot whose previous runner GitHub still
             # reports busy (e.g. left by a crashed or restarted broker).
             try:
@@ -1350,18 +909,14 @@ class Broker:
                 outcome = "slot-externally-busy"
                 return
             short = repo_cfg.name.split("/", 1)[1][:20]
-            runner_name = runner_name_override or f"jitpool-s{slot.index}-{short}-{int(time.time())}-j{job['id']}"[:64]
-            if mint is not None:
-                encoded, cleanup_id = mint(runner_name)
-            else:
-                jit = self.github.generate_jitconfig(repo_cfg.name, runner_name,
-                                                     self._runner_labels(repo_cfg, job), "/srv/runner/work")
-                encoded = jit["encoded_jit_config"]
+            runner_name = f"jitpool-s{slot.index}-{short}-{int(time.time())}-j{job['id']}"[:64]
+            jit = self.github.generate_jitconfig(repo_cfg.name, runner_name,
+                                                 self._runner_labels(repo_cfg, job), "/srv/runner/work")
             self.executor.wipe_workspaces(slot)
-            self._write_override(slot, encoded)
+            self._write_override(slot, jit["encoded_jit_config"])
             self.executor.up_pair(slot)
             pair_started = True
-            priority = repo_cfg.priority_labels_for(job) if mint is None else []
+            priority = repo_cfg.priority_labels_for(job)
             self.log(f"{repo_cfg.name}: started runner {runner_name} for job '{job.get('name', '')}' "
                      f"(slot {slot.project}"
                      + (f", priority: {', '.join(priority)} only" if priority else "") + ")")
@@ -1382,26 +937,21 @@ class Broker:
                 api_ok = True
                 busy = False
                 target_taken = False
-                lost_flag = False
                 try:
-                    if poll_job is not None:
-                        started_flag, lost_flag = poll_job()
-                        got_job = got_job or started_flag
-                    else:
-                        status = self.github.job_status(repo_cfg.name, job["id"])
-                        if status["runner_name"] == runner_name:
-                            got_job = True
-                        elif status["runner_name"] and status["status"] != "queued":
-                            target_taken = True
-                        if adopted_id is None:
-                            adopted_id = self._adopted_job(repo_cfg, runner_name)
-                            if adopted_id is not None:
-                                self._track_adopted(slot, adopted_id)
+                    status = self.github.job_status(repo_cfg.name, job["id"])
+                    if status["runner_name"] == runner_name:
+                        got_job = True
+                    elif status["runner_name"] and status["status"] != "queued":
+                        target_taken = True
+                    if adopted_id is None:
+                        adopted_id = self._adopted_job(repo_cfg, runner_name)
                         if adopted_id is not None:
-                            got_job = True
-                            if self.github.job_status(repo_cfg.name, adopted_id)["status"] == "completed":
-                                outcome = "finished"
-                                break
+                            self._track_adopted(slot, adopted_id)
+                    if adopted_id is not None:
+                        got_job = True
+                        if self.github.job_status(repo_cfg.name, adopted_id)["status"] == "completed":
+                            outcome = "finished"
+                            break
                     record = self._runner_record(repo_cfg, runner_name)
                     busy = bool(record and record.get("busy"))
                     if busy:
@@ -1415,13 +965,13 @@ class Broker:
                     outcome = "finished" if got_job else "exited-no-job"
                     break
                 if busy or adopted_id is not None:
-                    if (target_taken or lost_flag) and not announced_adopt:
+                    if target_taken and not announced_adopt:
                         self.log(f"{repo_cfg.name}: runner {runner_name} took a different job than "
                                  f"{job['id']}; monitoring it instead of tearing down")
                         announced_adopt = True
                     got_job = True
                     not_busy_polls = 0
-                elif (target_taken or lost_flag) and api_ok:
+                elif target_taken and api_ok:
                     # GitHub's busy flag and in-progress job list lag the
                     # assignment by seconds: a runner that just took another
                     # job looks idle. Tear down only when no Runner.Worker
@@ -1468,8 +1018,6 @@ class Broker:
                     self._remove_dind_volume(slot)
                 except Exception as err:
                     self.log(f"{repo_cfg.name}: could not stop slot {slot.project}: {err}")
-                if cleanup_runner is not None and cleanup_id is not None:
-                    cleanup_runner(cleanup_id)
             for path in (getattr(slot, "override_file", ""),):
                 try:
                     if path and os.path.exists(path):
@@ -1479,54 +1027,15 @@ class Broker:
             with self._lock:
                 self.in_flight.pop(self._in_flight_key(slot), None)
                 slot.busy = keep_external
-                if outcome == "idle-timeout" and mint is None and self.config.idle_cooldown > 0:
+                if outcome == "idle-timeout" and self.config.idle_cooldown > 0:
                     self._cooldown[job["id"]] = time.monotonic() + self.config.idle_cooldown
-            if outcome == "idle-timeout" and mint is None and self.config.idle_cooldown > 0:
+            if outcome == "idle-timeout" and self.config.idle_cooldown > 0:
                 self.log(f"{repo_cfg.name}: job {job['id']} got no runner within the idle timeout; "
                          f"not minting for it again for {self.config.idle_cooldown}s")
             self.log(f"{repo_cfg.name}: runner {runner_name or '(not started)'} done ({outcome})")
             self._wake.set()
 
     # -- main loop ----------------------------------------------------------
-
-    def _remove_stale_runners(self):
-        """Delete offline runners of this host left by a crashed broker."""
-        prefix = f"jitpool-{self.config.host_id}-"
-        active_names = set()
-        with self._lock:
-            active = list(self.in_flight.values())
-        for repo_cfg in self.config.repos:
-            if not repo_cfg.enabled or repo_cfg.effective_mode(self.config) != "scaleset":
-                continue
-            try:
-                for runner in self.github.runners(repo_cfg.name):
-                    name = runner.get("name", "")
-                    if name.startswith(prefix) and runner.get("status") == "offline" \
-                            and name not in active_names:
-                        self.github.delete_runner(repo_cfg.name, runner["id"])
-                        self.log(f"{repo_cfg.name}: removed stale runner {name}")
-            except Exception as err:
-                self.log(f"{repo_cfg.name}: stale-runner cleanup failed: {err}")
-
-    def _start_listeners(self):
-        for repo_cfg in self.config.repos:
-            if not repo_cfg.enabled or repo_cfg.effective_mode(self.config) != "scaleset":
-                continue
-            if self._scaleset_factory is None:
-                raise BrokerError(f"{repo_cfg.name}: scaleset mode needs a ScaleSetService factory")
-            listener = ScaleSetListener(self, repo_cfg, self._scaleset_factory(repo_cfg.name))
-            self.listeners[repo_cfg.name] = listener
-            if self._listener_threads:
-                thread = threading.Thread(target=listener.thread_main, daemon=True,
-                                          name=f"listen-{repo_cfg.name}")
-                thread.start()
-                self._listener_threads_list.append(thread)
-
-    def step_scaleset(self):
-        """One manual listener step + scheduling (tests; live uses threads)."""
-        for listener in list(self.listeners.values()):
-            listener.step()
-        return self._schedule_scaleset()
 
     def startup(self):
         self.render_slot_files()
@@ -1554,18 +1063,14 @@ class Broker:
                 self._remove_dind_volume(slot)
             except Exception as err:
                 self.log(f"{slot.project}: startup sweep failed: {err}")
-        self._remove_stale_runners()
-        self._start_listeners()
         enabled = [r.name for r in self.config.repos if r.enabled]
         self.log(f"serving {', '.join(enabled)}; slots={self.config.slots} "
-                 f"max_concurrent={self.config.max_concurrent} mode={self.config.mode} "
-                 f"host_id={self.config.host_id} arch={ARCH_LABEL}")
+                 f"max_concurrent={self.config.max_concurrent} arch={ARCH_LABEL}")
 
     def run(self, max_cycles=None):
         cycles = 0
         while not self._stopping.is_set():
             self.poll_once()
-            self._schedule_scaleset()
             cycles += 1
             if max_cycles is not None and cycles >= max_cycles:
                 break
@@ -1573,14 +1078,10 @@ class Broker:
             self._wake.clear()
         for thread in self._threads:
             thread.join(timeout=30)
-        for listener in list(self.listeners.values()):
-            listener.close()
 
     def stop(self):
         self._stopping.set()
         self._wake.set()
-        for listener in list(self.listeners.values()):
-            listener.stopping.set()
 
 
 # --------------------------------------------------------------------------
@@ -1615,9 +1116,6 @@ class FakeGitHub:
 
     def in_progress_jobs(self, repo):
         return list(getattr(self, "in_progress_by_repo", {}).get(repo, []))
-
-    def delete_runner(self, repo, runner_id):
-        pass
 
     def job_status(self, repo, job_id):
         polls = self._status_polls.get(job_id, 0) + 1
@@ -1661,9 +1159,6 @@ def main(argv=None):
             fixture = json.load(handle)
         config.poll_interval = 0
         config.job_poll_interval = 0
-        config.mode = "poll"  # the fake GitHub speaks poll mode only
-        for repo_cfg in config.repos:
-            repo_cfg.mode = ""
         import tempfile
         config.slot_dir = tempfile.mkdtemp(prefix="jit-broker-dryrun-")
         broker = Broker(config, FakeGitHub(fixture), FakeExecutor())
@@ -1684,8 +1179,7 @@ def main(argv=None):
     numbers = parse_private_key(pem)
     auth = AppAuth(config.app_id, numbers, config.installation_id)
     github = GitHub(auth, config.api_url)
-    broker = Broker(config, github, RealExecutor(config.runner_image),
-                    scaleset_factory=lambda repo: ScaleSetService(github, repo))
+    broker = Broker(config, github, RealExecutor(config.runner_image))
     broker.startup()
     try:
         broker.run()

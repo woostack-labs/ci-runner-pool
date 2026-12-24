@@ -5,9 +5,8 @@ contributors you would trust with that machine.
 
 ## What never to serve
 
-- **Public repositories.** In poll mode the broker skips them, but it asks GitHub only once per repository.
-  **In scale-set mode the broker doesn't check**, so keep them out of the list yourself. Before you make a
-  repository public, remove it from `broker.json` on every host and restart each broker, remove any other
+- **Public repositories.** The broker skips them, but it asks GitHub only once per repository. Before you
+  make a repository public, remove it from `broker.json` and restart the broker, remove any other
   self-hosted runner, and check that **Settings > Actions > Runners** lists none.
 - **Fork pull requests and `pull_request_target` workflows.** The broker doesn't check for either. Keep
   **Run workflows from fork pull requests** switched off in the repository's Actions settings.
@@ -42,8 +41,7 @@ left, so don't write secrets there, and don't pool repositories that shouldn't a
 
 - The GitHub App key is a file on the host, mounted read-only into the broker container. It isn't in an
   image, an environment variable, a log or a job container.
-- The broker signs its own App tokens. Installation tokens (1 hour) and scale-set admin tokens (about 16
-  minutes) stay in memory.
+- The broker signs its own App tokens. Installation tokens (1 hour) stay in memory.
 - A runner gets only its own JIT configuration, valid for that one runner.
 
 [Create the GitHub App](../broker/README.md#create-the-github-app) lists the permissions, how to protect

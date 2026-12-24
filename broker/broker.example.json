@@ -2,8 +2,6 @@
   "app_id": "REPLACE_WITH_APP_ID",
   "installation_id": "REPLACE_WITH_INSTALLATION_ID",
   "app_private_key_file": "/run/secrets/github-app-key.pem",
-  "mode": "poll",
-  "host_id": "pc1",
   "max_concurrent": 3,
   "slots": 2,
   "poll_interval": 20,
