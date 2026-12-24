@@ -17,6 +17,7 @@
       "name": "example-owner/app-one",
       "labels": ["app-one-ci"],
       "priority_labels": ["app-one-release"],
+      "priority_branch": "main",
       "enabled": true,
       "max_concurrent": 2
     },

@@ -780,8 +780,9 @@ class NewestFirstGitHub(FakeGitHub, GitHub):
         url = urllib.parse.urlsplit(path)
         if url.path.endswith("/actions/runs"):
             wanted = urllib.parse.parse_qs(url.query)["status"][0]
-            return {"workflow_runs": [{"id": run_id, "status": wanted} for run_id, jobs in runs.items()
-                                      if self.run_status(jobs) == wanted]}
+            return {"workflow_runs": [{"id": run_id, "status": wanted, "event": jobs[0].get("event", ""),
+                                       "head_branch": jobs[0].get("branch", "")}
+                                      for run_id, jobs in runs.items() if self.run_status(jobs) == wanted]}
         return {"jobs": runs[int(url.path.split("/")[-2])]}
 
     @staticmethod
@@ -909,6 +910,92 @@ class TestOldestJobNotStarved(unittest.TestCase):
         self.assertEqual(broker_obj.in_flight, {2: (one, LT.name), 1: (two, LT.name)})
         broker_obj._track_adopted(two, 3)
         self.assertEqual(broker_obj.in_flight, {2: (one, LT.name), 3: (two, LT.name)})
+
+
+class TestPriorityBranch(unittest.TestCase):
+    """Checks of the priority branch go before pull request checks."""
+
+    def check(self, number, event="pull_request", branch="some-change"):
+        return dict(job(number, ["self-hosted", "Linux", f"app-one-ci--{9000 + number}"],
+                        f"2026-01-01T00:{number:02d}:00Z"), event=event, branch=branch)
+
+    def broker(self, tmp, github, slots, cap):
+        broker_obj, _github, _executor = make_broker(tmp, fixture_with([]))
+        broker_obj.github, broker_obj.executor = github, JobBoundExecutor(github)
+        broker_obj.slots = broker_obj.slots[:slots]
+        broker_obj.config.repos[0].priority_branch = "main"
+        broker_obj.config.repos[0].max_concurrent = cap
+        broker_obj.startup()
+        return broker_obj
+
+    def test_default_branch_check_gets_the_next_runner(self):
+        github = NewestFirstGitHub([self.check(1), self.check(2), self.check(3),
+                                    self.check(4, "push", "main")])
+        with tempfile.TemporaryDirectory() as tmp:
+            broker_obj = self.broker(tmp, github, slots=1, cap=2)
+            for started in range(1, 6):
+                self.assertTrue(broker_obj.poll_once())
+                wait_for(lambda: len(github.took) == started)
+                if started == 1:  # newer runs of both kinds arrive
+                    github.push(self.check(5, "push", "main"))
+                    github.push(self.check(6))
+                github.finish(github.took[-1])
+                wait_idle(broker_obj)
+        self.assertEqual(github.took, [4, 5, 1, 2, 3])
+
+    def test_steady_stream_of_default_branch_checks_stays_within_caps(self):
+        for repo_cap, global_cap in ((1, 3), (2, 1)):
+            github = NewestFirstGitHub([self.check(1), self.check(2, "push", "main"),
+                                        self.check(3, "push", "main")])
+            with tempfile.TemporaryDirectory() as tmp:
+                broker_obj = self.broker(tmp, github, slots=2, cap=repo_cap)
+                broker_obj.config.max_concurrent = global_cap
+                for number in range(4, 9):
+                    self.assertTrue(broker_obj.poll_once())
+                    wait_for(lambda: len(github.took) == number - 3)
+                    github.push(self.check(number, "push", "main"))
+                    self.assertFalse(broker_obj.poll_once())  # a slot is free, the cap is not
+                    self.assertEqual(broker_obj._counts()[0], 1)
+                    github.finish(github.took[-1])
+                    wait_idle(broker_obj)
+            self.assertEqual(github.took, [2, 3, 4, 5, 6])
+
+    def test_only_pushes_and_manual_runs_on_that_branch_go_first(self):
+        repo = RepoConfig("example-owner/app-one", ["app-one-ci"], True, 2, priority_branch="main")
+
+        def first(newer, repo_cfg=repo):
+            jobs = {"example-owner/app-one": {"private": True, "jobs": [self.check(1), newer]}}
+            return choose_job(jobs, [repo_cfg], 0, {}, set(), 3)[1]["id"]
+
+        for event in ("push", "workflow_dispatch"):
+            self.assertEqual(first(self.check(2, event, "main")), 2, event)
+            self.assertEqual(first(self.check(2, event, "some-change")), 1, event)
+        # a pull request from a branch (or fork branch) called main, and events
+        # a pull request can cause that GitHub runs on the default branch
+        for event in ("pull_request", "pull_request_target", "workflow_run", "issue_comment"):
+            self.assertEqual(first(self.check(2, event, "main")), 1, event)
+        # off unless configured
+        self.assertEqual(first(self.check(2, "push", "main"), LT), 1)
+
+    def test_priority_label_still_goes_before_the_priority_branch(self):
+        repo = RepoConfig("example-owner/app-one", ["app-one-ci"], True, 2,
+                          priority_labels=["app-one-release"], priority_branch="main")
+        jobs = [self.check(1), self.check(2, "push", "main"),
+                job(3, ["self-hosted", "app-one-release"], "2026-01-01T00:03:00Z")]
+        _cfg, picked = choose_job({repo.name: {"private": True, "jobs": jobs}}, [repo], 0, {}, set(), 3)
+        self.assertEqual(picked["id"], 3)
+
+    def test_config_parses_and_refuses_scaleset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "broker.json")
+            repo = {"name": "example-owner/app", "labels": ["app-ci"], "priority_branch": "main"}
+            with open(path, "w") as fh:
+                json.dump({"app_id": "1", "repos": [repo]}, fh)
+            self.assertEqual(Config.from_file(path).repos[0].priority_branch, "main")
+            with open(path, "w") as fh:
+                json.dump({"app_id": "1", "mode": "scaleset", "repos": [repo]}, fh)
+            with self.assertRaises(broker.BrokerError):
+                Config.from_file(path)
 
 
 class FakeScalesetHub:
