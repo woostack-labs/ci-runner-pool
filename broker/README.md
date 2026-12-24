@@ -1,7 +1,7 @@
 # Broker manual
 
 How to set up, run and fix a broker. [The README](../README.md#quickstart) has the short version,
-[How jobs get runners](../docs/job-assignment.md) explains modes, labels and caps, and
+[How jobs get runners](../docs/job-assignment.md) explains labels, caps and several hosts, and
 [Security](../docs/security.md) lists the risks. Commands here run from `broker/`.
 
 - [Create the GitHub App](#create-the-github-app)
@@ -9,7 +9,6 @@ How to set up, run and fix a broker. [The README](../README.md#quickstart) has t
 - [Configure](#configure)
 - [Run](#run)
 - [Update or restart](#update-or-restart)
-- [Change modes](#change-modes)
 - [Remove a host](#remove-a-host)
 - [Disk space](#disk-space)
 - [Troubleshooting](#troubleshooting)
@@ -23,7 +22,7 @@ Once per account:
    unique name and use `https://github.com/<owner>` as the homepage URL.
 2. Under **Webhook**, clear **Active**. The broker never receives webhooks.
 3. Under **Repository permissions**, set only these:
-   - **Administration: Read and write**, to register runners and scale sets
+   - **Administration: Read and write**, to register runners
    - **Actions: Read-only**
    - **Metadata: Read-only**, which GitHub adds itself
 4. Allow installation on **Only on this account**, then create the App and note its **App ID**.
@@ -59,14 +58,12 @@ real files on the host only.
 | `app_id` | none | The App ID. |
 | `installation_id` | none | The installation ID. Leave it empty only if the App has one installation. A broker serves one installation, which must cover every repository listed. |
 | `app_private_key_file` | `/run/secrets/github-app-key.pem` | Path inside the broker container. Matches the mount in `compose.yaml`. |
-| `mode` | `poll` | `poll` or `scaleset`. See [Modes](../docs/job-assignment.md#modes). |
-| `host_id` | `pool1` | Lowercase letters, digits and hyphens. Must differ on every host. Names this host's scale sets and their runners. |
 | `slots` | `2` | Jobs this host runs at once. Size the Docker VM first. |
 | `max_concurrent` | `3` | Must be at least `slots`, so `slots` is the limit that counts. |
 | `poll_interval` | `20` | Seconds between polls, at least 5. |
 | `job_poll_interval` | `10` | Seconds between status checks of a started runner. |
 | `idle_timeout` | `240` | Seconds a runner may go without a job before it is removed. |
-| `idle_cooldown` | `600` | Poll mode: seconds a job is skipped after its runner hit `idle_timeout`. `0` turns this off. |
+| `idle_cooldown` | `600` | Seconds a job is skipped after its runner hit `idle_timeout`. `0` turns this off. |
 | `lost_race_grace` | `60` | Seconds a runner must have existed before it can be removed because another runner took its job. |
 | `runner_image` | `ci-runner-pool-runner:jit` | Image used to wipe workspaces. Keep it equal to the runner image in `slot.compose.template.yaml`. |
 
@@ -77,11 +74,10 @@ Each entry in `repos`:
 | `name` | required | `owner/repo` |
 | `labels` | none | The repository's own `runs-on` labels, without a [run ID](../docs/job-assignment.md#run-labels). |
 | `enabled` | `true` | Whether to serve the repository. |
-| `max_concurrent` | `1` | Jobs at once for this repository [on this host](../docs/job-assignment.md#caps). |
-| `mode` | the broker's | Overrides `mode` for this repository. |
-| `priority_labels` | none | Poll mode: [labels whose jobs go first](../docs/job-assignment.md#priority-labels). |
-| `priority_branch` | none | Poll mode: [branch whose checks go before other jobs](../docs/job-assignment.md#priority-branch). |
-| `workflows` | all | Poll mode: paths of the workflows to start runners for. [Not a safety boundary](../docs/job-assignment.md#keep-workflows-off-the-pool). |
+| `max_concurrent` | `1` | Jobs at once for this repository. See [Caps](../docs/job-assignment.md#caps). |
+| `priority_labels` | none | [Labels whose jobs go first](../docs/job-assignment.md#priority-labels). |
+| `priority_branch` | none | [Branch whose checks go before other jobs](../docs/job-assignment.md#priority-branch). |
+| `workflows` | all | Paths of the workflows to start runners for. [Not a safety boundary](../docs/job-assignment.md#keep-workflows-off-the-pool). |
 
 ## Run
 
@@ -90,10 +86,10 @@ docker compose up -d
 docker compose logs -f broker
 ```
 
-Startup is done when the log shows `serving <repos>; slots=… max_concurrent=… mode=… host_id=… arch=…`.
+Startup is done when the log shows `serving <repos>; slots=… max_concurrent=… arch=…`.
 
 At startup the broker removes slot containers left by an earlier one, except those whose runner is still
-busy. For scale-set repositories it also deletes this host's offline runners.
+busy.
 
 ## Update or restart
 
@@ -110,26 +106,10 @@ Jobs stay queued on GitHub during the restart.
 - **After a `git pull`:** build both runner images as in the [quickstart](../README.md#quickstart), then run
   `docker compose up -d --build`.
 
-## Change modes
-
-1. Set `mode` for the repository on every host that serves it. Never let one host poll while another uses
-   scale sets for the same repository.
-2. For `scaleset`, first remove the settings that mode
-   [refuses](../docs/job-assignment.md#scale-set-mode), switch workflows from run labels to the plain
-   label, and give each host its own `host_id`.
-3. [Restart](#update-or-restart) every broker.
-
-Going back to `poll` works the same way. The broker doesn't delete its scale sets when it stops, so a set
-named after `host_id` can stay registered on GitHub. Whether a leftover set affects later jobs hasn't been
-checked.
-
-Persistent runners you kept registered can take jobs on the plain label in the meantime.
-
 ## Remove a host
 
 When none of its runners is busy, run `docker compose down`. If the host won't come back, also delete the
-volumes that `docker volume ls --filter name=jitpool-` lists. In scale-set mode its scale sets can stay
-registered, as above.
+volumes that `docker volume ls --filter name=jitpool-` lists.
 
 ## Disk space
 
@@ -162,10 +142,10 @@ Use cron on macOS and Linux. On Windows, put the commands in a script and schedu
 | --- | --- |
 | `app_id is not set` | Fill in `broker.json`. |
 | 401 right after creating the App | New tokens can take a few seconds to work. The broker retries. |
-| `stale scale-set session`, or a 409 at startup | An earlier broker on this host left its session open, and the broker recreates its own scale set. If it keeps happening, look for a second broker with the same `host_id`. |
-| A job stays queued | Compare its `runs-on` with the runner's [labels](../docs/job-assignment.md#labels). Common causes are `X64` on an ARM64-only pool, a run label together with the plain label, and a run label in scale-set mode. |
+| `mode … is not supported` | Remove `mode` from `broker.json`, and list each repository [on one host only](../docs/job-assignment.md#several-hosts). |
+| A job stays queued | Compare its `runs-on` with the runner's [labels](../docs/job-assignment.md#labels). Common causes are `X64` on an ARM64 host, and a run label together with the plain label. |
 | `took a different job` | Normal with shared labels. The broker follows that job to its end. |
-| `done (lost-race)` | Another runner took the job, and this one was idle. Normal while a [persistent runner](../docs/job-assignment.md#poll-mode) serves the same repository. |
+| `done (lost-race)` | Another runner took the job, and this one was idle. Normal while a [persistent runner](../docs/job-assignment.md#which-job-goes-next) serves the same repository. |
 | `got no runner within the idle timeout` | GitHub listed the job as queued but didn't hand it out, for example because of `max-parallel` in a matrix. The broker tries again after `idle_cooldown`. |
 | The host's disk fills up | See [Disk space](#disk-space). |
 
@@ -176,4 +156,4 @@ python3 -m unittest test_broker
 python3 broker.py --config broker.example.json --dry-run --fixture fake-fixture.json
 ```
 
-Both use a fake GitHub and need no Docker or network. The dry run covers poll mode only.
+Both use a fake GitHub and need no Docker or network.

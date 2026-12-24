@@ -15,7 +15,7 @@ import unittest
 import urllib.parse
 
 import broker
-from broker import (AppAuth, Broker, Config, FakeExecutor, FakeGitHub, GitHub, GitHubError,
+from broker import (AppAuth, Broker, Config, FakeExecutor, FakeGitHub, GitHub,
                     RepoConfig, app_jwt, choose_job, parse_private_key, read_secret_file)
 
 def _der_length(n):
@@ -609,10 +609,9 @@ class TestExternalCapAccounting(unittest.TestCase):
 
 
 class TestSlotProjectPrefix(unittest.TestCase):
-    def _broker(self, tmp, prefix, host_id):
+    def _broker(self, tmp, prefix):
         config = Config(app_id="42", slots=1, max_concurrent=1, poll_interval=1,
-                        job_poll_interval=0, slot_dir=tmp, host_id=host_id,
-                        slot_project_prefix=prefix,
+                        job_poll_interval=0, slot_dir=tmp, slot_project_prefix=prefix,
                         template_file=os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                    "slot.compose.template.yaml"),
                         repos=[RepoConfig("example-owner/app-one", ["app-one-ci"], True, 1)])
@@ -621,20 +620,15 @@ class TestSlotProjectPrefix(unittest.TestCase):
 
     def test_custom_prefix_changes_project_name(self):
         with tempfile.TemporaryDirectory() as tmp:
-            broker_obj, _gh = self._broker(tmp, "jitpool-pc-a", "pc-a")
+            broker_obj, _gh = self._broker(tmp, "jitpool-pc-a")
             self.assertEqual(broker_obj.slots[0].project, "jitpool-pc-a-s1")
 
-    def test_busy_prefix_isolation_between_instances(self):
+    def test_custom_prefix_still_sees_its_busy_runner(self):
         with tempfile.TemporaryDirectory() as tmp:
-            broker_obj, github = self._broker(tmp, "jitpool-pc-a", "pc-a")
-            slot = broker_obj.slots[0]
+            broker_obj, github = self._broker(tmp, "jitpool-pc-a")
             github.runners_by_repo = {"example-owner/app-one": [
-                {"name": "jitpool-s1-app-one-1-j9", "busy": True},
-                {"name": "jitpool-pc-b-s1-app-one-1-j9", "busy": True}]}
-            self.assertIsNone(broker_obj._slot_busy_runner(slot))
-            github.runners_by_repo = {"example-owner/app-one": [
-                {"name": "jitpool-pc-a-s1-app-one-1-j9", "busy": True}]}
-            self.assertEqual(broker_obj._slot_busy_runner(slot), "jitpool-pc-a-s1-app-one-1-j9")
+                {"name": "jitpool-s1-app-one-1-j9", "busy": True}]}
+            self.assertEqual(broker_obj._slot_busy_runner(broker_obj.slots[0]), "jitpool-s1-app-one-1-j9")
 
 
 class TestWorkflowRestriction(unittest.TestCase):
@@ -735,17 +729,13 @@ class TestPriorityLabels(unittest.TestCase):
             self.assertEqual(first["labels"], ["self-hosted", "Linux", broker.ARCH_LABEL, "app-one-release"])
             self.assertTrue(any("priority: app-one-release only" in ln for ln in logs))
 
-    def test_config_parses_and_refuses_scaleset(self):
+    def test_config_parses(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "broker.json")
             repo = {"name": "example-owner/app", "labels": ["app-ci"], "priority_labels": ["app-release"]}
             with open(path, "w") as fh:
                 json.dump({"app_id": "1", "repos": [repo]}, fh)
             self.assertEqual(Config.from_file(path).repos[0].priority_labels, ["app-release"])
-            with open(path, "w") as fh:
-                json.dump({"app_id": "1", "mode": "scaleset", "repos": [repo]}, fh)
-            with self.assertRaises(broker.BrokerError):
-                Config.from_file(path)
             with open(path, "w") as fh:
                 json.dump({"app_id": "1", "repos": [dict(repo, priority_labels=["Linux"])]}, fh)
             with self.assertRaises(broker.BrokerError):
@@ -985,285 +975,22 @@ class TestPriorityBranch(unittest.TestCase):
         _cfg, picked = choose_job({repo.name: {"private": True, "jobs": jobs}}, [repo], 0, {}, set(), 3)
         self.assertEqual(picked["id"], 3)
 
-    def test_config_parses_and_refuses_scaleset(self):
+    def test_config_parses(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "broker.json")
             repo = {"name": "example-owner/app", "labels": ["app-ci"], "priority_branch": "main"}
             with open(path, "w") as fh:
                 json.dump({"app_id": "1", "repos": [repo]}, fh)
             self.assertEqual(Config.from_file(path).repos[0].priority_branch, "main")
-            with open(path, "w") as fh:
-                json.dump({"app_id": "1", "mode": "scaleset", "repos": [repo]}, fh)
-            with self.assertRaises(broker.BrokerError):
-                Config.from_file(path)
 
 
-class FakeScalesetHub:
-    """Fake GitHub assignment service shared by two brokers.
-
-    Assigns each job to exactly one scale set (up to the capacity that set
-    reports), mimicking GitHub's side: this proves our brokers never create
-    two runners for one job and respect their own caps. It cannot prove
-    GitHub itself behaves this way; that needs the live two-broker proof.
-    """
-
-    def __init__(self, repo, jobs):
-        self.repo = repo
-        self.jobs = [dict(job, assigned=None, started=False, done=False) for job in jobs]
-        self.services = {}
-        self.mints = []
-        self.removed = []
-        self.assignments = {}
-        self._next_id = 100
-
-    def _stats(self, service):
-        mine = [j for j in self.jobs if j["assigned"] == service.key]
-        return {"totalAssignedJobs": len([j for j in mine if not j["done"]]),
-                "totalRunningJobs": len([j for j in mine if j["started"] and not j["done"]])}
-
-    def _message(self, service, job_messages):
-        self._next_id += 1
-        return {"messageId": self._next_id, "messageType": "RunnerScaleSetJobMessages",
-                "body": json.dumps(job_messages), "statistics": self._stats(service)}
-
-    def poll(self, service, capacity):
-        active = len([j for j in self.jobs if j["assigned"] == service.key and not j["done"]])
-        for job in sorted(self.jobs, key=lambda j: j["queueTime"]):
-            if active >= capacity:
-                break
-            if job["assigned"] is not None or job["done"]:
-                continue
-            if not set(x.lower() for x in job["labels"]).issubset(service.label_set):
-                continue
-            job["assigned"] = service.key
-            service.key and self.assignments.update({job["jobId"]: service.key})
-            service.pending.append(self._message(service, [
-                {"messageType": "JobAssigned", "jobId": job["jobId"], "queueTime": job["queueTime"]}]))
-            active += 1
-        if service.pending:
-            return service.pending.pop(0)
-        return self._message(service, []) if False else None
-
-    def mark_started(self, job_id):
-        for job in self.jobs:
-            if job["jobId"] == job_id and not job["started"]:
-                job["started"] = True
-                service = self.services.get(job["assigned"])
-                if service is not None:
-                    service.pending.append(self._message(service, [
-                        {"messageType": "JobStarted", "jobId": job_id}]))
-
-    def mark_canceled(self, job_id):
-        for job in self.jobs:
-            if job["jobId"] == job_id:
-                service = self.services.get(job["assigned"])
-                if service is not None:
-                    service.pending.append(self._message(service, [
-                        {"messageType": "JobCompleted", "jobId": job_id, "result": "Canceled"}]))
-
-    def mark_done(self, job_id):
-        for job in self.jobs:
-            if job["jobId"] == job_id:
-                job["done"] = True
-
-
-class FakeScaleSetService:
-    def __init__(self, hub, repo):
-        self.hub = hub
-        self.repo = repo
-        self.key = None
-        self.label_set = set()
-        self.pending = []
-        self.scale_set_id = None
-        self.deleted_sets = []
-
-    def ensure_scale_set(self, name, labels):
-        self.key = (self.repo, name)
-        self.label_set = {x.lower() for x in labels}
-        self.scale_set_id = 42
-        self.hub.services[self.key] = self
-        return {"id": self.scale_set_id, "name": name}
-
-    def create_session(self, scale_set_id, owner):
-        return {"sessionId": 1, "messageQueueUrl": "fake://queue",
-                "messageQueueAccessToken": "t", "runnerScaleSet": {"id": scale_set_id}}
-
-    def refresh_session(self, scale_set_id, session):
-        return session
-
-    def delete_session(self, scale_set_id, session):
-        pass
-
-    def delete_scale_set(self, scale_set_id):
-        self.deleted_sets.append(scale_set_id)
-
-    def get_message(self, session, last_id, capacity):
-        message = self.hub.poll(self, capacity)
-        return message, session
-
-    def delete_message(self, session, message_id):
-        pass
-
-    def jit_config(self, scale_set_id, name, work_folder):
-        self.hub.mints.append({"name": name, "work_folder": work_folder, "service": self.key})
-        job_id = int(name.rsplit("-j", 1)[1])
-        self.hub.mark_started(job_id)
-        return {"runner": {"id": 9000 + job_id}, "encoded_jit_config": "fake-scale-jit"}
-
-    def remove_runner(self, runner_id):
-        self.hub.removed.append(runner_id)
-        self.hub.mark_done(runner_id - 9000)
-
-
-def make_scaleset_broker(tmp, hub, host_id, slots=1, logs=None, github=None,
-                         service_cls=None, executor=None):
-    config = Config(app_id="42", slots=slots, max_concurrent=3, mode="scaleset", host_id=host_id, lost_race_grace=0,
-                    poll_interval=1, job_poll_interval=0, slot_dir=tmp,
-                    template_file=os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                               "slot.compose.template.yaml"),
-                    repos=[RepoConfig("example-owner/app-one", ["app-one-ci"], True, 2)])
-    if github is None:
-        github = FakeGitHub({"repos": {"example-owner/app-one": {"private": True, "jobs": []}}})
-    logfn = logs.append if logs is not None else (lambda msg: None)
-    if executor is None:
-        executor = FakeExecutor(states=["running"] * 40 + ["exited"], logfn=logfn)
-    broker_obj = Broker(config, github, executor, logfn=logfn,
-                        scaleset_factory=lambda repo: (service_cls or FakeScaleSetService)(hub, repo),
-                        listener_threads=False)
-    return broker_obj, executor
-
-
-class NoStartScaleSetService(FakeScaleSetService):
-    """Mints JIT configs without marking the job started (lost-assignment rig)."""
-
-    def jit_config(self, scale_set_id, name, work_folder):
-        self.hub.mints.append({"name": name, "work_folder": work_folder, "service": self.key})
-        job_id = int(name.rsplit("-j", 1)[1])
-        return {"runner": {"id": 9000 + job_id}, "encoded_jit_config": "fake-scale-jit"}
-
-
-class ScalesetBusyGitHub(FakeGitHub):
-    """Runner busy until `release()` is called, then for busy_until more polls.
-
-    Holding busy until the test has delivered the lost-assignment message
-    keeps the test deterministic on a loaded host (the assignment thread
-    polls with no delay and could otherwise use up the busy polls first)."""
-
-    def __init__(self, hub, busy_until=25):
-        super().__init__({"repos": {"example-owner/app-one": {"private": True, "jobs": []}}})
-        self.hub = hub
-        self.busy_until = busy_until
-        self.runner_calls = 0
-        self.released_at = None
-
-    def release(self):
-        self.released_at = self.runner_calls
-
-    def runners(self, repo):
-        self.runner_calls += 1
-        if not self.hub.mints:
-            return []
-        busy = self.released_at is None or self.runner_calls <= self.released_at + self.busy_until
-        return [{"id": 7, "name": self.hub.mints[-1]["name"],
-                 "status": "online" if busy else "offline", "busy": busy}]
-
-
-def scaleset_job(job_id, when, labels=("self-hosted", "app-one-ci")):
-    return {"jobId": job_id, "queueTime": when, "labels": list(labels)}
-
-
-class TestScaleSets(unittest.TestCase):
+class TestArchLabel(unittest.TestCase):
     def test_arch_label_mapping(self):
         self.assertEqual(broker.arch_label("x86_64"), "X64")
         self.assertEqual(broker.arch_label("amd64"), "X64")
         self.assertEqual(broker.arch_label("arm64"), "ARM64")
         self.assertEqual(broker.arch_label("aarch64"), "ARM64")
         self.assertIn(broker.ARCH_LABEL.lower(), broker.SYSTEM_LABELS)
-
-    def test_workflows_allowlist_refused_in_scaleset_mode(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, "broker.json")
-            with open(path, "w") as fh:
-                json.dump({"app_id": "1", "mode": "scaleset",
-                           "repos": [{"name": "example-owner/app", "workflows": [".github/workflows/ci.yml"]}]}, fh)
-            with self.assertRaises(broker.BrokerError):
-                Config.from_file(path)
-            # Per-repo poll override keeps such a repo working (on every host).
-            with open(path, "w") as fh:
-                json.dump({"app_id": "1", "mode": "scaleset",
-                           "repos": [{"name": "example-owner/app", "mode": "poll",
-                                      "workflows": [".github/workflows/ci.yml"]}]}, fh)
-            cfg = Config.from_file(path)
-            self.assertEqual(cfg.repos[0].effective_mode(cfg), "poll")
-
-    def test_single_broker_scaleset_lifecycle(self):
-        logs = []
-        hub = FakeScalesetHub("example-owner/app-one", [scaleset_job(7001, "2026-01-01T00:00:00Z")])
-        with tempfile.TemporaryDirectory() as tmp:
-            broker_obj, executor = make_scaleset_broker(tmp, hub, "host-a", logs=logs)
-            broker_obj.startup()
-            for _ in range(30):
-                broker_obj.step_scaleset()
-                total, _b, _i = broker_obj._counts()
-                if total == 0 and hub.mints and not broker_obj.slots[0].busy:
-                    break
-                time.sleep(0.05)
-            wait_idle(broker_obj)
-            self.assertEqual(len(hub.mints), 1)
-            self.assertIn(broker.ARCH_LABEL.lower(), hub.services[[k for k in hub.services][0]].label_set)
-            self.assertEqual(hub.removed, [9000 + 7001])
-            self.assertEqual([c[0] for c in executor.calls],
-                             ["sweep", "volume-rm", "wipe", "up", "down", "volume-rm"])
-            self.assertEqual(executor.calls[1], ("volume-rm", "jitpool-s1_docker-data"))
-            self.assertEqual(executor.calls[-1], ("volume-rm", "jitpool-s1_docker-data"))
-            for line in logs:
-                self.assertNotIn("fake-scale-jit", line)
-
-    def test_scaleset_lost_assignment_still_busy_not_torn_down(self):
-        logs = []
-        hub = FakeScalesetHub("example-owner/app-one", [scaleset_job(7001, "2026-01-01T00:00:00Z")])
-        github = ScalesetBusyGitHub(hub, busy_until=25)
-        with tempfile.TemporaryDirectory() as tmp:
-            executor = RecordingExecutor(github, states=["running"] * 5000, logfn=logs.append)
-            broker_obj, _e = make_scaleset_broker(tmp, hub, "host-a", logs=logs, github=github,
-                                                  service_cls=NoStartScaleSetService, executor=executor)
-            broker_obj.startup()
-            broker_obj.step_scaleset()  # assignment arrives, runner starts (never marked started)
-            hub.mark_canceled(7001)     # GitHub takes the assignment back...
-            broker_obj.step_scaleset()  # ...listener records it lost; runner still busy
-            deadline = time.time() + 5
-            while not any("took a different job" in ln for ln in logs) and time.time() < deadline:
-                time.sleep(0.01)
-            github.release()            # only now may the runner go idle
-            wait_idle(broker_obj)
-            self.assertTrue(any("took a different job" in ln for ln in logs))
-            self.assertTrue(any("done (lost-race)" in ln for ln in logs))
-            self.assertEqual(len(executor.down_runner_calls), 1)
-            self.assertGreater(executor.down_runner_calls[0], github.released_at + github.busy_until)
-
-    def test_two_brokers_no_duplicate_runners_and_caps(self):
-        repo = "example-owner/app-one"
-        hub = FakeScalesetHub(repo, [
-            scaleset_job(8001, "2026-01-01T00:00:00Z"),
-            scaleset_job(8002, "2026-01-01T00:01:00Z"),
-            scaleset_job(8003, "2026-01-01T00:02:00Z"),
-        ])
-        with tempfile.TemporaryDirectory() as tmp:
-            a_dir, b_dir = os.path.join(tmp, "a"), os.path.join(tmp, "b")
-            os.makedirs(a_dir); os.makedirs(b_dir)
-            broker_a, _ea = make_scaleset_broker(a_dir, hub, "host-a", slots=1)
-            broker_b, _eb = make_scaleset_broker(b_dir, hub, "host-b", slots=1)
-            broker_a.startup(); broker_b.startup()
-            for _ in range(60):
-                broker_a.step_scaleset(); broker_b.step_scaleset()
-                time.sleep(0.05)
-                if len(hub.mints) >= 3:
-                    break
-            wait_idle(broker_a); wait_idle(broker_b)
-            minted = sorted(int(m["name"].rsplit("-j", 1)[1]) for m in hub.mints)
-            self.assertEqual(minted, [8001, 8002, 8003])  # each job minted once
-            self.assertEqual(len(hub.assignments), 3)
-            self.assertEqual(set(hub.assignments.values()) <= {(repo, "host-a"), (repo, "host-b")}, True)
 
 
 class TestConfig(unittest.TestCase):
@@ -1275,6 +1002,30 @@ class TestConfig(unittest.TestCase):
                            "repos": [{"name": "example-owner/app-two"}]}, fh)
             with self.assertRaises(broker.BrokerError):
                 Config.from_file(path)
+
+    def load(self, **settings):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "broker.json")
+            with open(path, "w") as fh:
+                json.dump(settings, fh)
+            return Config.from_file(path)
+
+    def test_removed_scale_set_mode_stops_the_broker(self):
+        repo = {"name": "example-owner/app"}
+        for settings in ({"mode": "scaleset", "repos": [repo]},
+                         {"mode": "scaleset", "repos": [dict(repo, mode="poll")]},
+                         {"repos": [dict(repo, mode="ScaleSet")]},
+                         {"mode": "poll", "repos": [dict(repo, mode="scaleset", enabled=False)]}):
+            with self.subTest(settings), self.assertRaisesRegex(
+                    broker.BrokerError, 'Scale-set mode was removed.*Remove "mode".*one host only'):
+                self.load(**settings)
+
+    def test_poll_mode_no_mode_and_dropped_settings_still_start(self):
+        repo = {"name": "example-owner/app"}
+        for settings in ({"repos": [repo]},
+                         {"mode": "poll", "host_id": "Not Valid", "repos": [dict(repo, mode="poll")]}):
+            with self.subTest(settings):
+                self.assertEqual(self.load(**settings).repos[0].name, "example-owner/app")
 
 
 if __name__ == "__main__":

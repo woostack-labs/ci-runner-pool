@@ -21,11 +21,9 @@ Hosts can run Windows, macOS or Linux, on x64 or ARM64. Jobs always run in Linux
 
 ## How a job runs
 
-This is poll mode, the default. In scale-set mode, GitHub first assigns the job to one host.
-
 ```mermaid
 sequenceDiagram
-  accTitle: A job from queued to removed in poll mode
+  accTitle: A job from queued to removed
   accDescr: GitHub queues a job. When a slot is free, the broker gets a runner configuration from GitHub and starts a slot pair. GitHub gives the runner any queued job its labels match. If that is another job, the first one stays queued and gets a new runner. When the job ends, the broker removes both containers.
   participant G as GitHub
   box transparent Your host
@@ -70,8 +68,8 @@ You need Docker with about 7 GB of memory per slot plus 2 GB, on a
    cp broker/broker.example.json broker/broker.json
    ```
 
-   In `broker/broker.json`, set `app_id`, `installation_id` and `host_id`, and replace the example
-   `repos` with yours:
+   In `broker/broker.json`, set `app_id` and `installation_id`, and replace the example `repos` with
+   yours:
 
    ```json
    "repos": [{ "name": "acme/app", "labels": ["app-ci"], "max_concurrent": 2 }]

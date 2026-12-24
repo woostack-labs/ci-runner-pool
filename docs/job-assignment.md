@@ -4,27 +4,15 @@
 its labels match, in no documented order. Newer jobs often go first. Labels are the only control you have
 over that choice.
 
-- [Modes](#modes)
+- [Which job goes next](#which-job-goes-next)
 - [Labels](#labels): [run labels](#run-labels), [priority labels](#priority-labels), [architecture](#architecture)
 - [Priority branch](#priority-branch)
 - [Keep workflows off the pool](#keep-workflows-off-the-pool)
 - [Caps](#caps)
+- [Several hosts](#several-hosts)
 - [When a slot pair is removed](#when-a-slot-pair-is-removed)
 
-## Modes
-
-Set `mode` for the whole broker or per repository.
-
-| | `poll` (default) | `scaleset` |
-| --- | --- | --- |
-| Who picks the job | The broker, from the jobs GitHub lists as queued | GitHub assigns it to one host's runner scale set |
-| Hosts per repository | One | Several |
-| Run labels, priority labels, priority branch, `workflows` list | Yes | No |
-
-**Use the same mode for a repository on every host.** A polling host can start a second runner for a job
-that a scale set already has.
-
-### Poll mode
+## Which job goes next
 
 Every `poll_interval` seconds the broker lists unfinished jobs and starts at most one runner. It takes
 the first job in this order that has a matching label and fits the [caps](#caps):
@@ -43,26 +31,6 @@ A persistent runner still registered on the repository can win jobs from the poo
 seconds, while the broker polls every 20 and then starts a slot. To use only the pool, stop that runner's
 container without deregistering it.
 
-### Scale-set mode
-
-Each host registers one [runner scale set](https://docs.github.com/en/actions/concepts/runners/runner-scale-sets)
-per repository. It is named after `host_id` and carries the repository's labels plus the host's system
-labels. The broker reports its free slots, GitHub assigns jobs up to that number, and the oldest assigned
-job gets the next free slot. Hosts share no database or files.
-
-- **Public preview.** GitHub's [client library](https://github.com/actions/scaleset) calls the API stable
-  but says client interfaces may change. The broker implements the protocol itself. If it breaks,
-  [go back to poll mode](../broker/README.md#change-modes).
-- **Late starts.** GitHub takes back a job that a host hasn't started within about 5 minutes and may give
-  it to another host. A host that sleeps or crashes delays its queued jobs by that long.
-- **Run labels never match**, so a job that asks for one waits.
-- **Refused settings.** The broker won't start if an enabled scale-set repository has `priority_labels`,
-  `priority_branch` or `workflows`.
-
-The protocol was checked against [solo-runner](https://github.com/sebiweise/solo-runner).
-[local-ci-pool](https://github.com/Nezhinskiy/local-ci-pool) also runs scale sets per repository on
-several hosts. This project adds a Docker daemon per job and GitHub App sign-in.
-
 ## Labels
 
 A job matches when the runner has every label in its `runs-on`. An ordinary runner carries `self-hosted`,
@@ -74,8 +42,7 @@ and priority labels.
 
 ### Run labels
 
-Poll mode only. In the workflow, add `--` and the run ID to the repository's label. `broker.json` keeps
-the plain label:
+In the workflow, add `--` and the run ID to the repository's label. `broker.json` keeps the plain label:
 
 ```yaml
 runs-on: [self-hosted, Linux, "app-ci--${{ github.run_id }}"]
@@ -90,14 +57,13 @@ GitHub: on 2026-12-24, 73 jobs in three repositories all ran on runners started 
   `--${{ github.run_id }}-lint`, or `--${{ github.run_id }}-${{ strategy.job-index }}` in a matrix.
 - Use the run label instead of the plain label. A job that asks for both matches no runner.
 - The repository's own label must not contain `--`, and priority labels take no suffix.
-- Update the broker on every host before a workflow switches. Older brokers and persistent runners ignore
-  these jobs.
+- Update the broker before a workflow switches. Older brokers and persistent runners ignore these jobs.
 
 Jobs on the plain label still work, without a guaranteed order.
 
 ### Priority labels
 
-Poll mode only. To put release or deploy jobs first, give them their own label and list it:
+To put release or deploy jobs first, give them their own label and list it:
 
 ```json
 { "name": "acme/app", "labels": ["app-ci"], "priority_labels": ["app-release"] }
@@ -120,18 +86,18 @@ The broker detects the architecture its Docker host runs and adds `X64` or `ARM6
 | `[self-hosted, Linux, X64, app-ci]` | Yes | Never |
 | `[self-hosted, Linux, ARM64, app-ci]` | Never | Yes |
 
-If a workflow needs one architecture, put it in `runs-on`. Otherwise a host of the other kind can take
-the job.
+If a workflow needs one architecture, put it in `runs-on`. A repository belongs to
+[one host](#several-hosts), so the pool can't run its jobs on both.
 
 ## Priority branch
 
-Poll mode only. A release often waits for the checks on the default branch. To run those before the checks
-of waiting pull requests:
+A release often waits for the checks on the default branch. To run those before the checks of waiting pull
+requests:
 
 1. Switch the workflows to [run labels](#run-labels). Without them GitHub may give the runner to a pull
    request job.
-2. Add `"priority_branch": "main"` to the repository in `broker.json` on every host, then
-   [restart the broker](../broker/README.md#update-or-restart). To undo it, remove the line and restart.
+2. Add `"priority_branch": "main"` to the repository in `broker.json`, then [restart the
+   broker](../broker/README.md#update-or-restart). To undo it, remove the line and restart.
 3. Check with a real run. A wrong name, or `refs/heads/main` instead of `main`, has no effect and isn't
    logged.
 
@@ -150,26 +116,41 @@ reads the branch and event from GitHub's record of the run.
 **Separate labels are the only safe way.** Give the jobs that must stay off the pool, such as production
 releases, a label the pool never lists.
 
-`workflows` in `broker.json` (poll mode only) limits which workflows the broker starts runners for. It is
-not a safety boundary: a started runner can still take a job from any other workflow with the same label.
+`workflows` in `broker.json` limits which workflows the broker starts runners for. It is not a safety
+boundary: a started runner can still take a job from any other workflow with the same label.
 
 If CI and production share one label, split it before you add the repository. Until then a pool runner may
-run a production job. Such a repository also has to stay in poll mode, on one host.
+run a production job.
 
 ## Caps
 
 - `slots` is how many jobs a host runs at once, across all repositories.
-- A repository's `max_concurrent` counts per host. To allow two jobs in total on two hosts, set 1 on each.
-  If every host has the full number, the total can go over it.
+- A repository's `max_concurrent` is how many of those jobs can be its own.
 
-Nothing counts across hosts except GitHub, which adds up the free slots each host reports in scale-set
-mode.
+## Several hosts
+
+**Each repository belongs to one host.** To use a second host, set up a broker there and divide the
+repositories: list each one in the `broker.json` of one host only. Leave it out of the others instead of
+setting `enabled` to `false`, because a broker also checks its disabled repositories for busy runners. The
+hosts can use the same GitHub App.
+
+Brokers don't know about each other. If two hosts list the same repository, both can start a runner for the
+same job. While one host runs a job of that repository in its slot 1, the other also holds its own slot 1,
+even for other repositories, and counts that runner against its caps. The second host can then look stuck.
+
+To move a repository, remove it from the first host and
+[restart that broker](../broker/README.md#update-or-restart). Then add it on the second host and restart
+that one. Its jobs stay queued in between.
+
+Scale-set mode, which let several hosts share a repository, was removed. The last commit that has it is
+`19eeb90`. A broker whose `broker.json` still asks for it doesn't start. Scale sets stay registered on GitHub
+after the broker stops, and only the old code can delete them (`ScaleSetService.delete_scale_set`). Stop the
+old broker first: while it runs, it creates a deleted scale set again.
 
 ## When a slot pair is removed
 
 The broker removes a pair when its runner exits, when the job it took completes, or when the runner has
-had no job for `idle_timeout`. In poll mode it also does so when another runner took the picked job and
-this one is idle.
+had no job for `idle_timeout`. It also does so when another runner took the picked job and this one is idle.
 
 **It never removes a pair while GitHub reports the runner busy**, whichever job it took. An early version
 did, and interrupted a production release. GitHub's busy flag lags by seconds, so two more checks apply:
