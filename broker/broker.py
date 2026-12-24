@@ -424,9 +424,11 @@ class GitHub:
             self._private_cache[repo] = bool(self.request("GET", f"/repos/{repo}", cache=True).get("private"))
         return self._private_cache[repo]
 
-    def queued_jobs(self, repo):
-        """Queued jobs of repo: [{id, name, labels, created_at}] (caller checks labels)."""
-        jobs, seen_runs = [], set()
+    def _active_jobs(self, repo):
+        """(run, job) for every job of repo's unfinished runs. GitHub lists a
+        run as queued while any of its jobs waits, even when another job of
+        the run is in progress, so a job's status must come from the job."""
+        found, seen_runs = [], set()
         for status in RUN_STATES:
             runs = self.request("GET", f"/repos/{repo}/actions/runs?status={status}&per_page=100", cache=True)
             for run in runs.get("workflow_runs", []):
@@ -435,16 +437,14 @@ class GitHub:
                 seen_runs.add(run["id"])
                 listing = self.request(
                     "GET", f"/repos/{repo}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100", cache=True)
-                for job in listing.get("jobs", []):
-                    if job.get("status") == "queued":
-                        jobs.append({
-                            "id": job["id"],
-                            "name": job.get("name", ""),
-                            "labels": job.get("labels", []),
-                            "created_at": job.get("created_at", ""),
-                            "workflow_path": run.get("path", ""),
-                        })
-        return jobs
+                found += [(run, job) for job in listing.get("jobs", [])]
+        return found
+
+    def queued_jobs(self, repo):
+        """Queued jobs of repo: [{id, name, labels, created_at}] (caller checks labels)."""
+        return [{"id": job["id"], "name": job.get("name", ""), "labels": job.get("labels", []),
+                 "created_at": job.get("created_at", ""), "workflow_path": run.get("path", "")}
+                for run, job in self._active_jobs(repo) if job.get("status") == "queued"]
 
     def generate_jitconfig(self, repo, name, labels, work_folder):
         return self.request(
@@ -469,20 +469,9 @@ class GitHub:
 
     def in_progress_jobs(self, repo):
         """In-progress jobs of repo: [{id, name, runner_name, status}]."""
-        jobs, seen_runs = [], set()
-        runs = self.request("GET", f"/repos/{repo}/actions/runs?status=in_progress&per_page=100", cache=True)
-        for run in runs.get("workflow_runs", []):
-            if run["id"] in seen_runs:
-                continue
-            seen_runs.add(run["id"])
-            listing = self.request(
-                "GET", f"/repos/{repo}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100", cache=True)
-            for job in listing.get("jobs", []):
-                if job.get("status") == "in_progress":
-                    jobs.append({"id": job["id"], "name": job.get("name", ""),
-                                 "runner_name": job.get("runner_name") or "",
-                                 "status": job.get("status", "")})
-        return jobs
+        return [{"id": job["id"], "name": job.get("name", ""),
+                 "runner_name": job.get("runner_name") or "", "status": job["status"]}
+                for _run, job in self._active_jobs(repo) if job.get("status") == "in_progress"]
 
     def delete_runner(self, repo, runner_id):
         try:
