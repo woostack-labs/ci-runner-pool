@@ -1224,20 +1224,24 @@ class TestWipe(unittest.TestCase):
     def test_real_wipe_leaves_only_the_tool_cache(self):
         image = os.environ["RUNNER_IMAGE"]
         slot = broker.Slot(index=1, project=f"wipetest-{os.getpid()}")
-        volumes = ["-v", f"{slot.project}_runner-state:/srv/runner", "-v", f"{slot.project}_pool-tmp:/tmp"]
 
-        def sh(script, *options):
-            return subprocess.run(["docker", "run", "--rm", *options, "--entrypoint", "sh", *volumes, image,
-                                   "-c", script], check=True, capture_output=True, text=True).stdout
+        def sh(script, tmp_mount="/tmp", user="runner"):
+            return subprocess.run(["docker", "run", "--rm", "--user", user, "--entrypoint", "sh",
+                                   "-v", f"{slot.project}_runner-state:/srv/runner",
+                                   "-v", f"{slot.project}_pool-tmp:{tmp_mount}", image, "-c", script],
+                                  check=True, capture_output=True, text=True).stdout
 
         self.addCleanup(subprocess.run, ["docker", "volume", "rm", f"{slot.project}_runner-state",
                                          f"{slot.project}_pool-tmp"], capture_output=True)
         sh("mkdir -p /srv/runner/work/_tool/node /srv/runner/work/app/locked && touch /tmp/left "
            "/srv/runner/work/app/locked/file && chmod 555 /srv/runner/work/app/locked")
-        sh("touch /tmp/left-by-root", "--user", "0")
+        sh("touch /tmp/left-by-root", user="0")
         broker.RealExecutor(image).wipe_workspaces(slot)
-        self.assertEqual(sh("cd /srv/runner/work && find . /tmp -mindepth 1"), "./_tool\n./_tool/node\n")
-        sh("touch /tmp/new /srv/runner/work/new")  # the next job can write to both
+        next_job = "/tmp:nocopy"  # mounted as in the slot template
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "slot.compose.template.yaml")) as fh:
+            self.assertIn(f"- pool-tmp:{next_job}\n", fh.read())
+        self.assertEqual(sh("cd /srv/runner/work && find . /tmp -mindepth 1", next_job), "./_tool\n./_tool/node\n")
+        sh("touch /tmp/new /srv/runner/work/new", next_job)  # the next job can write to both
 
 
 class TestConfig(unittest.TestCase):
