@@ -172,28 +172,24 @@ before the checks of waiting pull requests (poll mode only):
 2. Add `"priority_branch": "main"` (your default branch) to the repo in
    `broker.json` on every host and restart the broker when no pool job is
    running. Remove the line and restart to go back.
+3. Check with a real run on the branch. A misspelled name, or
+   `refs/heads/main` instead of `main`, has no effect and is not logged.
 
 The order is then: jobs on a priority label, jobs of the priority branch,
 everything else. Each group goes oldest first, across all repos, within the
 same caps. Running jobs are never stopped, so a default-branch job still
 waits for a free slot. While default-branch jobs keep arriving fast enough
-to fill the caps, pull request jobs wait.
+to fill the caps, everything else waits: pull request jobs, scheduled runs,
+and all jobs of repos without this setting, except jobs on a priority label.
 
 The broker takes the branch and event from GitHub's record of the run, not
 from the workflow. Only `push` and `workflow_dispatch` runs on that branch
 count. Scheduled runs don't, and neither do runs a pull request can cause on
 the default branch, such as `workflow_run` or `issue_comment`.
 
-What a pull request can and can't do:
-
-- Its code, title, branch name and workflow files can't move its runs into
-  the priority-branch group.
-- **By changing a workflow file it can still get ahead**, because it chooses
-  its own `runs-on`. It can ask for a priority label, or for the run label of
-  a waiting default-branch run and so take that run's runner. Review workflow
-  changes with that in mind, and only let people you trust push branches.
-- Someone who can push a tag named like the priority branch can also get
-  into the group.
+Pull request runs don't count for this group. This is an ordering aid, not a
+security boundary: treat anyone who can push to the repo as able to get a run
+in front, for example by changing a workflow file.
 
 ### Scale-set mode
 
