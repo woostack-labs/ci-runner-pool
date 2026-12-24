@@ -37,16 +37,16 @@ CI builds both architectures (arm64 via emulation) without pushing.
 | Go (checksum-pinned per architecture) | Workflows that run e.g. `go run …/actionlint`. |
 | Docker CLI + buildx (from the base) | Jobs that build/run containers against their slot's DinD sidecar. |
 
-Everything a job keeps between runs lives in the `/srv/runner` volume of
-its slot: workspaces per repo, the tool cache, the pnpm store, Playwright
-browsers, and Go caches. The job-started hook
+The `/srv/runner` volume holds workspaces per repo, the tool cache, the pnpm
+store, Playwright browsers, and Go caches. The job-started hook
 (`ACTIONS_RUNNER_HOOK_JOB_STARTED`) empties the sidecar daemon before each
-job (containers, networks, anonymous volumes) while keeping pulled images,
-so jobs never see each other's leftovers or held ports.
+job (containers, networks, anonymous volumes) while keeping pulled images.
+Under the broker, workspaces are wiped just before the slot's next job, and
+pulled images are normally deleted after each job; see
+[What stays between jobs](../docs/security.md#what-stays-between-jobs).
 
-Sizing measured on busy CI: a runner's working set peaks around 3–5 GB
-under browser-test loads. The broker's slot template caps runners at
-4 CPU / 6 GB and sidecars at 1 CPU / 1 GB; budget ~7 GB VM RAM per slot.
+For memory and CPU per slot, see
+[Prepare the host](../broker/README.md#prepare-the-host).
 
 ## Persistent mode (optional)
 
@@ -55,7 +55,8 @@ self-hosted runners registered to an organization or repo: `entrypoint.sh`
 registers on first start (`RUNNER_TOKEN`, `RUNNER_ORG`, `RUNNER_NAME`,
 `RUNNER_LABELS`), keeps the registration in the `/srv/runner` volume, and
 exits if DNS or the DinD sidecar is gone for two minutes so the restart
-policy brings it back in a fresh network. `compose.yaml` shows the
+policy brings it back in a fresh network. On stop it ends the listener
+cleanly, so the runner doesn't show as offline for minutes. `compose.yaml` shows the
 per-runner DinD sidecar pattern with caps (runner 4 CPU / 6 GB, sidecar
 1 CPU / 1 GB, `shm_size: 1g` for Chromium, all capabilities dropped except
 the sidecar's own `--privileged`).
@@ -68,5 +69,5 @@ runners.
 ## Updating the image
 
 Rebuild and recreate the containers; registrations (persistent mode) and
-caches live in volumes and survive. Under the broker, restart it when no
-pool job is running (see the top-level README).
+caches live in volumes and survive. Under the broker, follow
+[Update or restart](../broker/README.md#update-or-restart).

@@ -1,0 +1,55 @@
+# Security
+
+Anyone who can get a job onto the pool can run code on your host. Serve only private repositories whose
+contributors you would trust with that machine.
+
+## What never to serve
+
+- **Public repositories.** In poll mode the broker skips them, but it asks GitHub only once per repository.
+  **In scale-set mode the broker doesn't check**, so keep them out of the list yourself. Before you make a
+  repository public, remove it from `broker.json` on every host and restart each broker, remove any other
+  self-hosted runner, and check that **Settings > Actions > Runners** lists none.
+- **Fork pull requests and `pull_request_target` workflows.** The broker doesn't check for either. Keep
+  **Run workflows from fork pull requests** switched off in the repository's Actions settings.
+
+GitHub also [advises against self-hosted runners for public repositories](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners).
+This repository's own CI uses only GitHub-hosted runners and never `pull_request_target`.
+
+## What a job can reach
+
+Slots keep well-behaved jobs apart. They don't contain hostile code.
+
+- **The slot's Docker daemon is privileged.** Docker-in-Docker needs that, and a job controls the daemon.
+  Docker says a privileged container is
+  [not a securely sandboxed process](https://docs.docker.com/reference/cli/docker/container/run/#privileged)
+  and can take control of its host. Here that is the Docker VM, or the machine itself on Linux.
+- **The broker holds the host's Docker socket**, which is equivalent to root in the same place. It
+  publishes no ports. A job that breaks out can reach the socket and the App key.
+- **The runner container** has all capabilities dropped and `no-new-privileges` set. It gets its own
+  daemon's socket, not the host's.
+
+## What stays between jobs
+
+Each job gets a new runner, registered for one repository and one job, and a new Docker daemon. The broker
+wipes the slot's workspaces before each job and deletes the daemon's data afterwards. That deletion is
+best-effort: if it fails, the data stays for the slot's next job, and the log may not say so.
+
+**The slot's caches and `/tmp` stay**, and the next job there can come from another repository. The caches
+are the tool cache, package stores, browsers and Go caches. A job can read or change what an earlier job
+left, so don't write secrets there, and don't pool repositories that shouldn't affect each other.
+
+## Keys and tokens
+
+- The GitHub App key is a file on the host, mounted read-only into the broker container. It isn't in an
+  image, an environment variable, a log or a job container.
+- The broker signs its own App tokens. Installation tokens (1 hour) and scale-set admin tokens (about 16
+  minutes) stay in memory.
+- A runner gets only its own JIT configuration, valid for that one runner.
+
+[Create the GitHub App](../broker/README.md#create-the-github-app) lists the permissions, how to protect
+the key and what to do if it leaks.
+
+## Which jobs the pool runs
+
+`workflows` and `priority_branch` are not security boundaries. Only separate labels
+[keep a workflow off the pool](job-assignment.md#keep-workflows-off-the-pool).
