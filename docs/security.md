@@ -5,9 +5,10 @@ contributors you would trust with that machine.
 
 ## What never to serve
 
-- **Public repositories.** In poll mode the broker skips them. It asks GitHub once per repository, so if
-  you make one public, remove it from `broker.json` and restart. **In scale-set mode the broker doesn't
-  check**, so keep them out of the list yourself.
+- **Public repositories.** In poll mode the broker skips them, but it asks GitHub only once per repository.
+  **In scale-set mode the broker doesn't check**, so keep them out of the list yourself. Before you make a
+  repository public, remove it from `broker.json` on every host and restart each broker, remove any other
+  self-hosted runner, and check that **Settings > Actions > Runners** lists none.
 - **Fork pull requests and `pull_request_target` workflows.** The broker doesn't check for either. Keep
   **Run workflows from fork pull requests** switched off in the repository's Actions settings.
 
