@@ -22,23 +22,25 @@ Hosts can run Windows, macOS or Linux, on x64 or ARM64. Jobs always run in Linux
 ## How a job runs
 
 ```mermaid
-flowchart TD
+sequenceDiagram
   accTitle: A job from queued to removed
-  accDescr: The broker picks a queued job and starts a slot pair. GitHub gives the runner a queued job its labels match, which can be another job than the one picked. The job runs, then the runner and its Docker daemon are removed. A job that was passed over stays queued and gets another runner.
-  queued["Job queued on GitHub"]
-  subgraph host["Your host"]
-    pick["Broker picks a job when a slot is free"]
-    pair["Slot pair starts:<br/>JIT runner + its own Docker daemon"]
-    run["Job runs"]
-    gone["Both containers are removed"]
+  accDescr: GitHub queues a job. When a slot is free, the broker gets a runner configuration from GitHub and starts a slot pair. GitHub gives the runner any queued job its labels match. If that is another job, the first one stays queued and gets a new runner. When the job ends, the broker removes both containers.
+  participant G as GitHub
+  box transparent Your host
+    participant B as Broker
+    participant S as Slot pair
   end
-  assign{"GitHub gives the runner<br/>a job its labels match"}
-  queued --> pick --> pair --> assign
-  assign -->|"the picked job, or another"| run --> gone
-  assign -.->|"a passed-over job stays queued"| queued
+  G->>B: Job is queued
+  Note over B: Waits for a free slot
+  B->>G: Requests a one-job runner with the job's labels
+  B->>S: Starts the runner and its own Docker daemon
+  G->>S: Assigns any queued job the labels match
+  Note over G,S: If it is another job, the first stays queued<br/>and gets a new runner
+  S->>G: Runs the job and reports the result
+  B->>S: Removes both containers
 ```
 
-GitHub documents no order for that choice. Add the run ID to the label, as below, to tie a runner to one
+GitHub documents no order for the jobs it assigns. Add the run ID to the label, as below, to tie a runner to one
 workflow run. [How jobs get runners](docs/job-assignment.md) covers labels, order, caps and several hosts.
 
 ## Quickstart
