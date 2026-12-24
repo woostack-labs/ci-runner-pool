@@ -21,9 +21,11 @@ Hosts can run Windows, macOS or Linux, on x64 or ARM64. Jobs always run in Linux
 
 ## How a job runs
 
+This is poll mode, the default. In scale-set mode, GitHub first assigns the job to one host.
+
 ```mermaid
 sequenceDiagram
-  accTitle: A job from queued to removed
+  accTitle: A job from queued to removed in poll mode
   accDescr: GitHub queues a job. When a slot is free, the broker gets a runner configuration from GitHub and starts a slot pair. GitHub gives the runner any queued job its labels match. If that is another job, the first one stays queued and gets a new runner. When the job ends, the broker removes both containers.
   participant G as GitHub
   box transparent Your host
@@ -32,7 +34,7 @@ sequenceDiagram
   end
   G->>B: Job is queued
   Note over B: Waits for a free slot
-  B->>G: Requests a one-job runner with the job's labels
+  B->>G: Requests a one-job runner with matching labels
   B->>S: Starts the runner and its own Docker daemon
   G->>S: Assigns any queued job the labels match
   Note over G,S: If it is another job, the first stays queued<br/>and gets a new runner
@@ -40,8 +42,9 @@ sequenceDiagram
   B->>S: Removes both containers
 ```
 
-GitHub documents no order for the jobs it assigns. Add the run ID to the label, as below, to tie a runner to one
-workflow run. [How jobs get runners](docs/job-assignment.md) covers labels, order, caps and several hosts.
+GitHub documents no order for the jobs it assigns. Add the run ID to the label, as below, to keep other
+runs that use a custom label from taking the runner. [How jobs get runners](docs/job-assignment.md)
+covers labels, order, caps and several hosts.
 
 ## Quickstart
 

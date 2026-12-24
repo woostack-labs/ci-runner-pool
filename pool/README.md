@@ -41,7 +41,8 @@ The `/srv/runner` volume holds workspaces per repo, the tool cache, the pnpm
 store, Playwright browsers, and Go caches. The job-started hook
 (`ACTIONS_RUNNER_HOOK_JOB_STARTED`) empties the sidecar daemon before each
 job (containers, networks, anonymous volumes) while keeping pulled images.
-Under the broker, workspaces and pulled images don't outlive the job; see
+Under the broker, workspaces are wiped just before the slot's next job, and
+pulled images are normally deleted after each job; see
 [What stays between jobs](../docs/security.md#what-stays-between-jobs).
 
 For memory and CPU per slot, see

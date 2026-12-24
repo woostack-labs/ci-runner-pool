@@ -134,7 +134,8 @@ registered, as above.
 ## Disk space
 
 After each job the broker deletes the data volume of the slot's Docker daemon, so images and layers don't
-pile up. The slot's caches stay in its `runner-state` volume.
+pile up. This is [best-effort](../docs/security.md#what-stays-between-jobs), so a deletion can fail
+unnoticed. The slot's caches stay in its `runner-state` volume.
 
 **Old persistent runners with a Docker sidecar do fill the disk.** Every job's service containers leave
 anonymous volumes inside the sidecar, until the host's disk is full and Docker stops. Prune them every hour.

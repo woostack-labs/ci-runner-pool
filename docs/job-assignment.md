@@ -81,9 +81,10 @@ the plain label:
 runs-on: [self-hosted, Linux, "app-ci--${{ github.run_id }}"]
 ```
 
-The job's runner then carries only that label and the system labels, so no other run can take it. This is
-the only way to make sure the oldest job goes first. It has been checked on GitHub: on 2026-12-24, 73 jobs
-in three repositories all ran on runners started for their own run.
+The job's runner then carries only that label and the system labels. Another run can take it only with a
+job that asks only for `self-hosted`, `Linux` or an architecture, as [Labels](#labels) says. In a repository
+without such jobs, this is the only way to make sure the oldest job goes first. It has been checked on
+GitHub: on 2026-12-24, 73 jobs in three repositories all ran on runners started for their own run.
 
 - Jobs of one run can still swap runners. To prevent that, give each its own suffix, for example
   `--${{ github.run_id }}-lint`, or `--${{ github.run_id }}-${{ strategy.job-index }}` in a matrix.

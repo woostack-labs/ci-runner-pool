@@ -8,8 +8,8 @@ contributors you would trust with that machine.
 - **Public repositories.** In poll mode the broker skips them. It asks GitHub once per repository, so if
   you make one public, remove it from `broker.json` and restart. **In scale-set mode the broker doesn't
   check**, so keep them out of the list yourself.
-- **Fork pull requests and `pull_request_target` workflows.** The broker doesn't check for either. Send
-  fork pull requests to a GitHub-hosted runner in `runs-on`.
+- **Fork pull requests and `pull_request_target` workflows.** The broker doesn't check for either. Keep
+  **Run workflows from fork pull requests** switched off in the repository's Actions settings.
 
 GitHub also [advises against self-hosted runners for public repositories](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners).
 This repository's own CI uses only GitHub-hosted runners and never `pull_request_target`.
@@ -30,7 +30,8 @@ Slots keep well-behaved jobs apart. They don't contain hostile code.
 ## What stays between jobs
 
 Each job gets a new runner, registered for one repository and one job, and a new Docker daemon. The broker
-wipes the slot's workspaces before each job and deletes the daemon's data afterwards.
+wipes the slot's workspaces before each job and deletes the daemon's data afterwards. That deletion is
+best-effort: if it fails, the data stays for the slot's next job, and the log may not say so.
 
 **The slot's caches and `/tmp` stay**, and the next job there can come from another repository. The caches
 are the tool cache, package stores, browsers and Go caches. A job can read or change what an earlier job
