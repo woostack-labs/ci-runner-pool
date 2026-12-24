@@ -12,9 +12,10 @@ import os
 import tempfile
 import time
 import unittest
+import urllib.parse
 
 import broker
-from broker import (AppAuth, Broker, Config, FakeExecutor, FakeGitHub, GitHubError,
+from broker import (AppAuth, Broker, Config, FakeExecutor, FakeGitHub, GitHub, GitHubError,
                     RepoConfig, app_jwt, choose_job, parse_private_key, read_secret_file)
 
 def _der_length(n):
@@ -751,9 +752,15 @@ class TestPriorityLabels(unittest.TestCase):
                 Config.from_file(path)
 
 
-class NewestFirstGitHub(FakeGitHub):
+class NewestFirstGitHub(FakeGitHub, GitHub):
     """Worst case of GitHub's undocumented order: a new runner takes the
-    newest queued job its labels match. Jobs run until finish()."""
+    newest queued job its labels match. Jobs run until finish().
+
+    Only request() is faked for listing jobs, so the broker's own queries run
+    against run statuses. A job is its own run unless it has a run_id."""
+
+    queued_jobs = GitHub.queued_jobs
+    in_progress_jobs = GitHub.in_progress_jobs
 
     def __init__(self, jobs):
         super().__init__(fixture_with([]))
@@ -766,11 +773,22 @@ class NewestFirstGitHub(FakeGitHub):
     def finish(self, job_id):
         self.jobs[job_id]["status"] = "completed"
 
-    def queued_jobs(self, repo):
-        return [dict(j) for j in list(self.jobs.values()) if j["status"] == "queued"]
+    def request(self, method, path, body=None, cache=False):
+        runs = {}
+        for found in list(self.jobs.values()):
+            runs.setdefault(found.get("run_id", found["id"]), []).append(dict(found))
+        url = urllib.parse.urlsplit(path)
+        if url.path.endswith("/actions/runs"):
+            wanted = urllib.parse.parse_qs(url.query)["status"][0]
+            return {"workflow_runs": [{"id": run_id, "status": wanted} for run_id, jobs in runs.items()
+                                      if self.run_status(jobs) == wanted]}
+        return {"jobs": runs[int(url.path.split("/")[-2])]}
 
-    def in_progress_jobs(self, repo):
-        return [dict(j) for j in list(self.jobs.values()) if j["status"] == "in_progress"]
+    @staticmethod
+    def run_status(jobs):
+        """As GitHub lists it: queued while any job waits, even if another runs."""
+        statuses = {j["status"] for j in jobs}
+        return next((s for s in ("queued", "in_progress") if s in statuses), "completed")
 
     def job_status(self, repo, job_id):
         found = self.jobs[job_id]
@@ -860,7 +878,14 @@ class TestOldestJobNotStarved(unittest.TestCase):
             self.assertFalse(broker.job_is_eligible(with_labels(*labels), repo), labels)
 
     def test_passed_over_job_gets_another_runner_at_once(self):
-        github = NewestFirstGitHub([self.ci_job(1, False), self.ci_job(2, False)])
+        self.check_passed_over([self.ci_job(1, False), self.ci_job(2, False)])
+
+    def test_passed_over_job_gets_another_runner_when_the_run_is_listed_as_queued(self):
+        jobs = [dict(self.ci_job(number, False), run_id=70) for number in (1, 2)]
+        self.check_passed_over(jobs)
+
+    def check_passed_over(self, jobs):
+        github = NewestFirstGitHub(jobs)
         with tempfile.TemporaryDirectory() as tmp:
             broker_obj, _github, _executor = make_broker(tmp, fixture_with([]))
             broker_obj.github, broker_obj.executor = github, JobBoundExecutor(github)
