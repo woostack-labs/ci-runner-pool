@@ -6,6 +6,7 @@ over that choice.
 
 - [Which job goes next](#which-job-goes-next)
 - [Labels](#labels): [run labels](#run-labels), [priority labels](#priority-labels), [architecture](#architecture)
+- [Priority level](#priority-level)
 - [Priority branch](#priority-branch)
 - [Keep workflows off the pool](#keep-workflows-off-the-pool)
 - [Caps](#caps)
@@ -17,12 +18,14 @@ over that choice.
 Every `poll_interval` seconds the broker lists unfinished jobs and starts at most one runner. It takes
 the first job in this order that has a matching label and fits the [caps](#caps):
 
-1. jobs on a [priority label](#priority-labels)
-2. jobs of a [priority branch](#priority-branch)
-3. everything else
+1. jobs on a [priority label](#priority-labels) before all others
+2. then jobs of the repository with the lowest [priority level](#priority-level)
+3. then jobs of a [priority branch](#priority-branch), except that the branch makes no difference between
+   jobs on a priority label
+4. then the oldest job
 
-Each group goes oldest first, across all repositories. Just before starting, the broker checks that no
-other runner has taken the job.
+With no levels set, step 2 has no effect. Just before starting, the broker checks that no other runner has
+taken the job.
 
 If the runner takes a different job, the broker counts it against that job and lets the passed-over job
 have another runner.
@@ -50,8 +53,9 @@ runs-on: [self-hosted, Linux, "app-ci--${{ github.run_id }}"]
 
 The job's runner then carries only that label and the system labels. Another run can take it only with a
 job that asks only for `self-hosted`, `Linux` or an architecture, as [Labels](#labels) says. In a repository
-without such jobs, this is the only way to make sure the oldest job goes first. It has been checked on
-GitHub: on 2026-12-24, 73 jobs in three repositories all ran on runners started for their own run.
+without such jobs, this is the only way to make sure the runner takes a job of the run it was started for. It
+has been checked on GitHub: on 2026-12-24, 73 jobs in three repositories all ran on runners started for
+their own run.
 
 - Jobs of one run can still swap runners. To prevent that, give each its own suffix, for example
   `--${{ github.run_id }}-lint`, or `--${{ github.run_id }}-${{ strategy.job-index }}` in a matrix.
@@ -89,10 +93,32 @@ The broker detects the architecture its Docker host runs and adds `X64` or `ARM6
 If a workflow needs one architecture, put it in `runs-on`. A repository belongs to
 [one host](#several-hosts), so the pool can't run its jobs on both.
 
+## Priority level
+
+To put some repositories before others, give them a `priority_level` in `broker.json`. The lowest number
+goes first, and repositories can share one:
+
+```json
+{ "name": "acme/app", "labels": ["app-ci"], "priority_level": 1 },
+{ "name": "acme/web", "labels": ["web-ci"], "priority_level": 2 },
+{ "name": "acme/api", "labels": ["api-ci"], "priority_level": 2 },
+{ "name": "acme/docs", "labels": ["docs-ci"] }
+```
+
+Here `acme/app` goes first, then `acme/web` and `acme/api` together, then `acme/docs`: a repository without
+a level comes after all that have one. [Restart the broker](../broker/README.md#update-or-restart) after a
+change. To undo it, remove the lines and restart.
+
+- **Lower repositories can wait a long time**, for as long as higher ones keep the slots full. A repository
+  at its own `max_concurrent` doesn't hold up the others, so set it below `slots` to leave them room.
+- **Priority labels still come first.** A release of `acme/docs` goes before an ordinary job of `acme/app`.
+  Between two releases, the level decides.
+- **Running jobs are never stopped.** The level only decides which waiting job gets the next free slot.
+
 ## Priority branch
 
 A release often waits for the checks on the default branch. To run those before the checks of waiting pull
-requests:
+requests in repositories of the same [level](#priority-level):
 
 1. Switch the workflows to [run labels](#run-labels). Without them GitHub may give the runner to a pull
    request job.
@@ -106,7 +132,8 @@ that a pull request can cause on the default branch, such as `workflow_run` or `
 reads the branch and event from GitHub's record of the run.
 
 - **Other jobs can wait a long time.** While these jobs fill the caps, all others wait except jobs on a
-  priority label. That includes scheduled runs and the jobs of repositories without this setting.
+  priority label and jobs of repositories with a lower [level](#priority-level) number. That includes
+  scheduled runs and the jobs of repositories without this setting.
 - **Running jobs are never stopped**, so these jobs still wait for a free slot.
 - **It is not a security boundary.** Anyone who can push to the repository can get a run in front, for
   example by changing a workflow file.

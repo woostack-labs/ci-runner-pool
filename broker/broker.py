@@ -29,6 +29,7 @@ import base64
 import calendar
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -192,6 +193,7 @@ class RepoConfig:
     workflows: list = field(default_factory=list)  # path allowlist; empty = all workflows
     priority_labels: list = field(default_factory=list)  # served first, by runners carrying only them
     priority_branch: str = ""       # this branch's checks go before pull request checks
+    priority_level: float = math.inf  # lowest first across repos; inf = not set, after all others
 
     def _priority_set(self):
         return {label.lower() for label in self.priority_labels}
@@ -287,6 +289,7 @@ class Config:
                 workflows=[str(x) for x in entry.get("workflows", [])],
                 priority_labels=[str(x) for x in entry.get("priority_labels", [])],
                 priority_branch=str(entry.get("priority_branch", "")).strip(),
+                priority_level=entry.get("priority_level", math.inf),
             ))
         if cfg.max_concurrent < 1 or cfg.slots < 1:
             raise BrokerError("max_concurrent and slots must be at least 1")
@@ -298,6 +301,10 @@ class Config:
             if {x.lower() for x in repo_cfg.priority_labels} & SYSTEM_LABELS:
                 raise BrokerError(f"{repo_cfg.name}: priority_labels cannot include self-hosted, "
                                   "Linux or the architecture label")
+        for entry in raw.get("repos", []):
+            if type(entry.get("priority_level", 0)) is not int:  # bool is an int subclass
+                raise BrokerError(f"{entry['name']}: priority_level must be a whole number such as 1, "
+                                  f"not {json.dumps(entry['priority_level'])}")
         return cfg
 
 
@@ -478,11 +485,12 @@ def job_is_eligible(job, repo_cfg):
 
 
 def choose_job(jobs_by_repo, repo_cfgs, running_total, running_by_repo, in_flight_ids, max_concurrent):
-    """Oldest eligible queued job across enabled repos, honoring caps.
+    """Next eligible queued job across enabled repos, honoring caps.
 
     Priority jobs (carrying one of their repo's priority_labels) go before
-    every other job, then come jobs of their repo's priority_branch, oldest
-    first within each group; the caps still apply to them.
+    every other job. Within both groups the repo with the lowest
+    priority_level goes first. Within a level, ordinary jobs of their repo's
+    priority_branch go first, then the oldest job.
 
     jobs_by_repo: {repo_name: {"private": bool, "jobs": [...]}}
     Returns (RepoConfig, job) or None.
@@ -503,7 +511,8 @@ def choose_job(jobs_by_repo, repo_cfgs, running_total, running_by_repo, in_fligh
                 continue
             if repo_cfg.workflows and job.get("workflow_path") not in repo_cfg.workflows:
                 continue  # same label, excluded workflow (e.g. app-two production/release)
-            key = (0 if repo_cfg.priority_labels_for(job) else 1 if repo_cfg.on_priority_branch(job) else 2,
+            group = 0 if repo_cfg.priority_labels_for(job) else 1 if repo_cfg.on_priority_branch(job) else 2
+            key = (group > 0, repo_cfg.priority_level, group,
                    parse_ts(job["created_at"]) if job.get("created_at") else 0)
             if best is None or key < best[0]:
                 best = (key, repo_cfg, job)
@@ -809,7 +818,7 @@ class Broker:
         return private
 
     def poll_once(self):
-        """Start at most one assignment (oldest eligible job)."""
+        """Start at most one assignment (the job choose_job picks)."""
         self._reap_external_slots()
         self._retry_failed_cleanups()
         slot = self._free_slot()

@@ -76,7 +76,8 @@ Each entry in `repos`:
 | `enabled` | `true` | Whether to serve the repository. |
 | `max_concurrent` | `1` | Jobs at once for this repository. See [Caps](../docs/job-assignment.md#caps). |
 | `priority_labels` | none | [Labels whose jobs go first](../docs/job-assignment.md#priority-labels). |
-| `priority_branch` | none | [Branch whose checks go before other jobs](../docs/job-assignment.md#priority-branch). |
+| `priority_branch` | none | [Branch whose checks go before other jobs](../docs/job-assignment.md#priority-branch) of the same level. |
+| `priority_level` | none | A whole number. [Repositories with the lowest go first](../docs/job-assignment.md#priority-level), those without it last. Lower repositories can wait a long time. |
 | `workflows` | all | Paths of the workflows to start runners for. [Not a safety boundary](../docs/job-assignment.md#keep-workflows-off-the-pool). |
 
 ## Run
