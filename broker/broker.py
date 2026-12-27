@@ -591,10 +591,15 @@ class RealExecutor:
         return "Runner.Worker" in result.stdout
 
     def runner_state(self, slot):
-        result = self._run(["docker", "inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}",
-                            slot.runner_container], check=False)
-        if result.returncode != 0:
-            return "missing", None
+        """(status, exit code) of the slot's runner container, "missing" only
+        when Docker says that it doesn't exist. Raises on any other error."""
+        try:
+            result = self._run(["docker", "inspect", "--type", "container", "-f",
+                                "{{.State.Status}} {{.State.ExitCode}}", slot.runner_container])
+        except BrokerError as err:
+            if "no such container" in str(err).lower():
+                return "missing", None
+            raise
         parts = result.stdout.strip().split()
         code = None
         if len(parts) == 2 and parts[1].lstrip("-").isdigit():
@@ -889,7 +894,7 @@ class Broker:
                 name = record.get("name", "")
                 if record.get("busy") and name.startswith(f"jitpool-s{slot.index}-"):
                     return name, repo_cfg.name
-        if self._may_have_job(slot):
+        if self._has_job(slot) is not False:
             return slot.runner_container, ""
         return None, None
 
@@ -936,23 +941,25 @@ class Broker:
                 slot.cleanup_failed = slot.busy = False
             self.log(f"{slot.project}: clean again; slot back in use")
 
-    def _worker_running(self, slot):
-        """True only when the executor positively sees a Runner.Worker."""
+    def _runner_state(self, slot):
+        """State of the slot's runner container, or "unknown" when Docker gives
+        no clear answer: the runner may then have a job, so it must stay."""
         try:
-            return self.executor.runner_has_worker(slot) is True
+            state, _code = self.executor.runner_state(slot)
         except Exception as err:
-            self.log(f"{slot.project}: worker check failed: {err}")
-            return False
+            self._log_problem(slot.project, "docker", f"Docker gives no answer about its runner ({err}); "
+                                                      "leaving it alone until it does")
+            return "unknown"
+        self._problem_over(slot.project, "docker")
+        return state
 
-    def _may_have_job(self, slot):
-        """True when the slot's runner has a Runner.Worker, and also when that
-        can't be checked while its container is running."""
-        try:
-            worker = self.executor.runner_has_worker(slot)
-            return self.executor.runner_state(slot)[0] == "running" if worker is None else worker
-        except Exception as err:
-            self.log(f"{slot.project}: worker check failed: {err}")
-            return True
+    def _has_job(self, slot):
+        """Whether the slot's runner has a Runner.Worker, or None when Docker
+        can't tell. Only False allows removing the runner."""
+        worker = self.executor.runner_has_worker(slot)
+        if worker is None and self._runner_state(slot) not in ("running", "unknown"):
+            return False
+        return worker
 
     def _write_override(self, slot, encoded_jitconfig):
         content = ('services:\n  runner:\n    command: ["--jitconfig", '
@@ -1054,8 +1061,7 @@ class Broker:
                     api_ok = False
                     self._log_problem(repo_cfg.name, runner_name,
                                       f"runner {runner_name} status check failed (not tearing down): {err}", err)
-                state, _code = self.executor.runner_state(slot)
-                if state in ("exited", "dead", "missing"):
+                if self._runner_state(slot) in ("exited", "dead", "missing"):
                     outcome = "finished" if got_job else "exited-no-job"
                     break
                 if busy or adopted_id is not None:
@@ -1071,7 +1077,8 @@ class Broker:
                     # job looks idle. Tear down only when no Runner.Worker
                     # process runs in the slot, the runner is older than the
                     # grace period, and two consecutive polls agree.
-                    if self._worker_running(slot):
+                    has_job = self._has_job(slot)
+                    if has_job:
                         got_job = True
                         last_busy_at = time.monotonic()
                         not_busy_polls = 0
@@ -1079,6 +1086,8 @@ class Broker:
                             self.log(f"{repo_cfg.name}: runner {runner_name} is running a job GitHub does "
                                      f"not report yet; monitoring it instead of tearing down")
                             announced_worker = True
+                    elif has_job is None:
+                        not_busy_polls = 0
                     else:
                         not_busy_polls += 1
                         if not_busy_polls >= 2 and \
@@ -1088,7 +1097,7 @@ class Broker:
                 # A repo that is no longer private: remove a runner that still
                 # waits for a job. GitHub refuses if it has just got one.
                 if api_ok and record and not got_job and self._is_private(repo_cfg.name) is False \
-                        and not self._worker_running(slot):
+                        and self._has_job(slot) is False:
                     try:
                         self.github.delete_runner(repo_cfg.name, record["id"])
                         outcome = "not-private"
@@ -1105,7 +1114,7 @@ class Broker:
                         and time.monotonic() - started_at > self.config.idle_timeout \
                         and (last_busy_at is None
                              or time.monotonic() - last_busy_at > self.config.idle_timeout):
-                    if self._may_have_job(slot):
+                    if self._has_job(slot) is not False:
                         got_job = True
                         last_busy_at = time.monotonic()
                     else:

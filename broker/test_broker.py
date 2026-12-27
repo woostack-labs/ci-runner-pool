@@ -1643,6 +1643,143 @@ class TestSlotCleanup(unittest.TestCase):
             self.assertFalse(broker_obj.slots[0].busy)
 
 
+class TestDockerFault(unittest.TestCase):
+    """Docker gives no clear answer about a runner: that never counts as gone or idle."""
+
+    FAULTS = (subprocess.CompletedProcess([], 1, "", "Cannot connect to the Docker daemon at unix:///x"),
+              subprocess.TimeoutExpired("docker", 600))
+
+    def setUp(self):
+        self.start()
+
+    def start(self):
+        """A broker with the real executor and a scripted docker command."""
+        self.logs, self.containers, self.downs = [], {}, []
+        self.worker = True      # whether a running runner has a Runner.Worker
+        self.fault = None       # what the subcommands in self.failing do
+        self.failing = ("top", "inspect", "compose", "run", "volume")
+        waiting = job(1001, ["self-hosted", "app-one-ci"], "2026-01-01T00:00:00Z")
+        waiting["never_starts"] = True
+        self.job = waiting
+        self.github = WaitingRunnerGitHub([waiting])
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.broker, _github, _executor = make_broker(tmp.name, {}, logs=self.logs)
+        self.broker.github = self.github
+        self.broker.executor = broker.RealExecutor(logfn=self.logs.append)
+        self.broker.config.job_poll_interval = 0.01
+        self.broker.config.lost_race_grace = 0
+        patcher = mock.patch.object(broker.subprocess, "run", side_effect=self.docker)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def docker(self, args, **_kwargs):
+        command = args[1]
+        if "down" in args:
+            self.downs.append(args[3])
+        if self.fault and command in self.failing:
+            if isinstance(self.fault, Exception):
+                raise self.fault
+            return self.fault
+        code, out, err = 0, "", ""
+        if command == "compose":
+            self.containers[f"{args[3]}-runner"] = "running" if "up" in args else None
+        elif command in ("top", "inspect"):
+            state = self.containers.get(args[-1])
+            if state is None:
+                code, err = 1, f"Error response from daemon: No such container: {args[-1]}"
+            elif command == "inspect":
+                out = f"{state} 0\n"
+            elif state == "running":
+                out = "Runner.Listener\n" + "Runner.Worker\n" * self.worker
+            else:
+                code, err = 1, f"Error response from daemon: container {args[-1]} is not running"
+        return subprocess.CompletedProcess(args, code, out, err)
+
+    def wait_for(self, condition):
+        deadline = time.time() + 10
+        while not condition():
+            self.assertLess(time.time(), deadline, "timed out")
+            time.sleep(0.01)
+
+    def start_runner(self):
+        self.broker.startup()
+        self.assertTrue(self.broker.poll_once())
+        self.wait_for(lambda: any("started runner" in ln for ln in self.logs))
+        self.downs.clear()
+
+    def assert_runner_stays(self):
+        polls = self.github.runner_calls
+        self.wait_for(lambda: self.github.runner_calls > polls + 5 or self.downs)
+        self.assertEqual(self.downs, [])
+
+    def about_docker(self):
+        return [ln for ln in self.logs if "Docker gives no answer" in ln]
+
+    def test_busy_runner_is_kept_until_docker_answers(self):
+        for fault in self.FAULTS:
+            with self.subTest(fault):
+                self.start()
+                self.github.busy = True
+                self.start_runner()
+                self.fault = fault
+                self.assert_runner_stays()
+                self.assertEqual(len(self.about_docker()), 1)
+                self.fault = None
+                self.assert_runner_stays()
+                self.containers["jitpool-s1-runner"] = "exited"
+                wait_idle(self.broker)
+                self.assertEqual(self.downs, ["jitpool-s1"])
+                self.assertFalse(self.broker.slots[0].busy)
+
+    def test_container_that_is_gone_frees_its_slot(self):
+        self.github.busy = True
+        self.start_runner()
+        self.containers.clear()
+        wait_idle(self.broker)
+        self.assertFalse(self.broker.slots[0].busy)
+        self.assertEqual(self.about_docker(), [])
+
+    def test_failed_worker_check_is_not_an_idle_runner(self):
+        self.start_runner()
+        self.fault, self.failing = self.FAULTS[0], ("top",)
+        self.job["taken_by_other"] = "another-runner"  # ours has a job GitHub doesn't report yet
+        self.assert_runner_stays()
+        self.fault, self.worker = None, False
+        wait_idle(self.broker)
+        self.assertTrue(any("done (lost-race)" in ln for ln in self.logs))
+
+    def test_failed_worker_check_does_not_remove_a_runner_of_a_public_repo(self):
+        self.start_runner()
+        self.fault, self.failing = self.FAULTS[0], ("top",)
+        with mock.patch.object(broker, "PRIVATE_RECHECK", 0):
+            self.github.set_private(False)
+            self.assert_runner_stays()
+            self.assertEqual(self.github.deleted_runners, [])
+            self.fault, self.worker = None, False
+            wait_idle(self.broker)
+        self.assertEqual(self.github.deleted_runners, [7])
+
+    def test_restarted_broker_keeps_runners_until_docker_answers(self):
+        for fault in self.FAULTS:
+            with self.subTest(fault):
+                self.start()
+                self.containers["jitpool-s1-runner"] = "running"  # slot 2 has no container
+                self.fault = fault
+                self.broker.startup()
+                for _ in range(3):
+                    self.broker.poll_once()
+                self.assertEqual(self.downs, [])
+                self.assertEqual(len(self.about_docker()), 2)  # one for each slot
+                self.fault = None
+                self.broker._reap_external_slots()
+                self.assertEqual(self.downs, ["jitpool-s2"])
+                self.worker = False
+                self.broker._reap_external_slots()
+                self.assertEqual(self.downs, ["jitpool-s2", "jitpool-s1"])
+                self.assertFalse(any(slot.busy for slot in self.broker.slots))
+
+
 class TestUnreadableRepo(unittest.TestCase):
     """One listed repository answers 404; the others are still served."""
 
