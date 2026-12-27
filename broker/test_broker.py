@@ -18,7 +18,8 @@ from unittest import mock
 
 import broker
 from broker import (AppAuth, Broker, Config, FakeExecutor, FakeGitHub, GitHub,
-                    RepoConfig, app_jwt, choose_job, parse_private_key, read_secret_file)
+                    RepoConfig, app_jwt, parse_private_key, read_secret_file)
+from job_order import choose_job, job_is_eligible
 
 def _der_length(n):
     if n < 128:
@@ -721,7 +722,7 @@ class TestPriorityLabels(unittest.TestCase):
         # and matches no runner this broker mints
         mixed = job(6, ["self-hosted", "app-one-release", "app-one-ci"], "2026-12-14T15:00:00Z")
         self.assertEqual(both.priority_labels_for(mixed), [])
-        self.assertFalse(broker.job_is_eligible(mixed, both))
+        self.assertFalse(job_is_eligible(mixed, both))
 
     def test_release_minted_ahead_of_older_queued_ci(self):
         logs = []
@@ -867,7 +868,7 @@ class TestOldestJobNotStarved(unittest.TestCase):
             return job(1, ["self-hosted", *labels], "2026-01-01T00:00:00Z")
 
         bound = with_labels("app-one-ci--9001")
-        self.assertTrue(broker.job_is_eligible(bound, repo))
+        self.assertTrue(job_is_eligible(bound, repo))
         self.assertEqual(b._runner_labels(repo, bound), sys_labels + ["app-one-ci--9001"])
         # ordinary and priority jobs keep their runners
         self.assertEqual(b._runner_labels(repo, with_labels("app-one-ci")), sys_labels + ["app-one-ci"])
@@ -877,7 +878,7 @@ class TestOldestJobNotStarved(unittest.TestCase):
         # beside the shared one (whose runner a plain job could take)
         for labels in (["other-ci--9001"], ["app-one-ci--"], ["app-one-release--9001"],
                        ["app-one-ci", "app-one-ci--9001"]):
-            self.assertFalse(broker.job_is_eligible(with_labels(*labels), repo), labels)
+            self.assertFalse(job_is_eligible(with_labels(*labels), repo), labels)
 
     def test_passed_over_job_gets_another_runner_at_once(self):
         self.check_passed_over([self.ci_job(1, False), self.ci_job(2, False)])
