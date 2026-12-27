@@ -9,6 +9,7 @@ over that choice.
 - [Priority level](#priority-level)
 - [Priority branch](#priority-branch)
 - [Fix a failing main first](#fix-a-failing-main-first)
+- [Long waits](#long-waits)
 - [Keep workflows off the pool](#keep-workflows-off-the-pool)
 - [Caps](#caps)
 - [Several hosts](#several-hosts)
@@ -21,12 +22,13 @@ the first job in this order that has a matching label and fits the [caps](#caps)
 
 1. jobs on a [priority label](#priority-labels) before all others
 2. then, while a repository's main is failing, [its fix and its runs on main](#fix-a-failing-main-first)
-3. then jobs of the repository with the lowest [priority level](#priority-level)
-4. then jobs of a [priority branch](#priority-branch)
-5. then the oldest job
+3. then, if `long_wait_hours` is set, one job that has [waited longer than that](#long-waits)
+4. then jobs of the repository with the lowest [priority level](#priority-level)
+5. then jobs of a [priority branch](#priority-branch)
+6. then the oldest job
 
 Between two jobs of step 1 or two of step 2, the level decides and then the oldest; the branch makes no
-difference. With no levels set, step 3 has no effect. Just before starting, the broker checks that no other
+difference. With no levels set, step 4 has no effect. Just before starting, the broker checks that no other
 runner has taken the job.
 
 If the runner takes a different job, the broker counts it against that job and lets the passed-over job
@@ -111,8 +113,9 @@ Here `acme/app` goes first, then `acme/web` and `acme/api` together, then `acme/
 a level comes after all that have one. [Restart the broker](../broker/README.md#update-or-restart) after a
 change. To undo it, remove the lines and restart.
 
-- **Lower repositories can wait a long time**, for as long as higher ones keep the slots full. A repository
-  at its own `max_concurrent` doesn't hold up the others, so set it below `slots` to leave them room.
+- **Lower repositories can wait a long time**, for as long as higher ones keep the slots full. To limit that,
+  set [`long_wait_hours`](#long-waits). A repository at its own `max_concurrent` doesn't hold up the others,
+  so you can also set that below `slots` to leave them room.
 - **Priority labels still come first.** A release of `acme/docs` goes before an ordinary job of `acme/app`.
   Between two releases, the level decides.
 - **So does the fix for a failing main**, in [repositories with a priority branch](#fix-a-failing-main-first).
@@ -135,9 +138,9 @@ that a pull request can cause on the default branch, such as `workflow_run` or `
 reads the branch and event from GitHub's record of the run.
 
 - **Other jobs can wait a long time.** While these jobs fill the caps, all others wait except jobs on a
-  priority label, jobs that [fix a failing main](#fix-a-failing-main-first) and jobs of repositories with a
-  lower [level](#priority-level) number. That includes scheduled runs and the jobs of repositories without
-  this setting.
+  priority label, jobs that [fix a failing main](#fix-a-failing-main-first), jobs of repositories with a
+  lower [level](#priority-level) number and, if you set it, one job after a [long wait](#long-waits). That
+  includes scheduled runs and the jobs of repositories without this setting.
 - **Running jobs are never stopped**, so these jobs still wait for a free slot.
 - **It is not a security boundary.** Anyone who can push to the repository can get a run in front, for
   example by changing a workflow file.
@@ -167,6 +170,35 @@ the priority branch, such as the run after the merge.
 The broker asks GitHub about main only while that can change which job is next. If the request fails, the
 jobs keep their ordinary place and the log says `cannot tell whether main is failing`. When a job was moved
 ahead of others for this reason, its `started runner` line ends with `went first: main is failing`.
+
+## Long waits
+
+Set `long_wait_hours` in `broker.json` to let jobs that have waited longer go ahead, one at a time:
+
+```json
+"long_wait_hours": 2
+```
+
+The longest wait goes first, across all repositories the broker serves. It counts from the job's
+`created_at` on GitHub. [Restart the broker](../broker/README.md#update-or-restart) after a change. To undo
+it, remove the line and restart. Without it, no job goes ahead for this reason.
+
+- **One at a time.** Until the runner of such a job is gone, all others keep their ordinary place, so the
+  other slots still go to the repositories with the lowest level. On a host with one slot there are no others:
+  jobs over the limit then run one after another before any ordinary job. A job that was next anyway doesn't
+  count.
+- **[Priority labels](#priority-labels) and the [fix for a failing main](#fix-a-failing-main-first) still go
+  first.**
+- **[Caps](#caps) still apply and running jobs are never stopped.** If a repository is at its
+  `max_concurrent`, the next longest wait goes instead.
+- **Each job gets one try per `long_wait_hours`.** If it is still queued after its runner is gone, its wait
+  counts anew from that try, and until then it keeps its ordinary place. A job that no runner takes therefore
+  can't hold up the others. Use [run labels](#run-labels), or GitHub may give the runner to another job of the
+  repository.
+- **After a restart** the broker no longer knows which running jobs went ahead or which jobs had a try, so one
+  more job can go ahead while an earlier one still runs.
+
+The `started runner` line of such a job ends with, for example, `went first: waited 2h 14m`.
 
 ## Keep workflows off the pool
 

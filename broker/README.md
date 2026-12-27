@@ -64,6 +64,7 @@ real files on the host only.
 | `job_poll_interval` | `10` | Seconds between status checks of a started runner. |
 | `idle_timeout` | `240` | Seconds a runner may go without a job before it is removed. |
 | `idle_cooldown` | `600` | Seconds a job is skipped after its runner hit `idle_timeout`. `0` turns this off. |
+| `long_wait_hours` | none | Hours, above zero; `0.5` works too. A job that has waited longer [goes before those of every level](../docs/job-assignment.md#long-waits), one at a time. |
 | `lost_race_grace` | `60` | Seconds a runner must have existed before it can be removed because another runner took its job. |
 | `runner_image` | `ci-runner-pool-runner:jit` | Image used to empty workspaces and `/tmp`. Keep it equal to the runner image in `slot.compose.template.yaml`. |
 
@@ -77,7 +78,7 @@ Each entry in `repos`:
 | `max_concurrent` | `1` | Jobs at once for this repository. See [Caps](../docs/job-assignment.md#caps). |
 | `priority_labels` | none | [Labels whose jobs go first](../docs/job-assignment.md#priority-labels). |
 | `priority_branch` | none | [Branch whose checks go before other jobs](../docs/job-assignment.md#priority-branch) of the same level. While it is failing, its checks and [its fix](../docs/job-assignment.md#fix-a-failing-main-first) go before those of every level. |
-| `priority_level` | none | A whole number. [Repositories with the lowest go first](../docs/job-assignment.md#priority-level), those without it last. Releases and [the fix for a failing main](../docs/job-assignment.md#fix-a-failing-main-first) still go before all others. Lower repositories can wait a long time. |
+| `priority_level` | none | A whole number. [Repositories with the lowest go first](../docs/job-assignment.md#priority-level), those without it last. Releases and [the fix for a failing main](../docs/job-assignment.md#fix-a-failing-main-first) still go before all others. Lower repositories can wait a long time, unless you set `long_wait_hours`. |
 | `workflows` | all | Paths of the workflows to start runners for. [Not a safety boundary](../docs/job-assignment.md#keep-workflows-off-the-pool). |
 
 ## Run

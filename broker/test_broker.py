@@ -1154,6 +1154,131 @@ class TestRedMain(unittest.TestCase):
                          ["acme/docs: cannot tell whether main is failing: HTTP 502 Bad Gateway"])
 
 
+class TestLongWait(unittest.TestCase):
+    """With long_wait_hours, a job that waited longer goes first, one at a time."""
+
+    def job(self, number, name, hours, label="ci", branch="some-change"):
+        """A pull request's job that was created so many hours ago."""
+        created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - hours * 3600))
+        return dict(job(number, ["self-hosted", f"{name}-{label}"], created),
+                    event="pull_request", branch=branch, never_starts=True)
+
+    def serve(self, *jobs, hours=2, docs_cap=3, red=False):
+        """A broker with three slots for app (level 1), web (level 2) and docs
+        (no level). Its runners get no job and stay until done() or idle_timeout."""
+        self.logs, self.gone = [], set()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.broker, self.github, executor = make_broker(tmp.name, {"repos": {
+            f"acme/{name}": {"private": True, "jobs": [j for j in jobs if j["labels"][1].startswith(name)],
+                             "push_runs": [{"run_number": 1, "workflow_id": 1, "conclusion": "failure"}] * red}
+            for name in ("app", "web", "docs")}}, logs=self.logs)
+        executor.runner_state = lambda slot: ("exited" if slot.index in self.gone else "running", 0)
+        self.broker.config.long_wait_hours = hours
+        self.broker.config.repos = [
+            RepoConfig(f"acme/{name}", [f"{name}-ci"], True, cap, priority_labels=[f"{name}-release"],
+                       priority_branch="main", priority_level=level)
+            for name, cap, level in (("docs", docs_cap, float("inf")), ("web", 3, 2), ("app", 3, 1))]
+        self.broker.slots.append(broker.Slot(index=3, project="jitpool-s3"))
+        self.broker.startup()
+        self.addCleanup(self.broker.stop)
+
+    def started(self):
+        """Id of the job that gets the next runner, or None."""
+        known = len(self.logs)
+        if not self.broker.poll_once():
+            return None
+        wait_for(lambda: any("started runner" in ln or "done (" in ln for ln in self.logs[known:]))
+        line = next(ln for ln in self.logs[known:] if "started runner" in ln or "done (" in ln)
+        self.went_first = line.partition("went first: ")[2].rstrip(")")
+        return int(line.partition("-j")[2].split()[0])
+
+    def done(self, job_id):
+        """The runner started for job_id goes, and the job with it."""
+        slot = self.broker.in_flight[job_id][0]
+        for repo in self.github.fixture["repos"].values():
+            repo["jobs"] = [j for j in repo["jobs"] if j["id"] != job_id]
+        self.gone.add(slot.index)
+        wait_for(lambda: not slot.busy)
+        self.gone.clear()
+
+    def test_goes_first_only_after_the_set_time(self):
+        for hours, waited, first, why in ((2, 2 - 1 / 60, 1, ""), (2, 2 + 1 / 60, 2, "waited 2h 1m"),
+                                          (0.5, 0.45, 1, ""), (0.5, 0.55, 2, "waited 0h 33m")):
+            self.serve(self.job(1, "app", 0.1), self.job(2, "docs", waited), hours=hours)
+            self.assertEqual((self.started(), self.went_first), (first, why))
+
+    def test_without_the_setting_the_level_decides(self):
+        self.serve(self.job(1, "docs", 90), self.job(2, "web", 50), self.job(3, "app", 0),
+                   hours=Config().long_wait_hours)
+        self.assertEqual([self.started() for _ in range(3)], [3, 2, 1])
+        self.assertFalse(any("went first" in ln for ln in self.logs))
+
+    def test_longest_wait_goes_first_and_the_next_one_when_its_runner_is_gone(self):
+        self.serve(self.job(1, "app", 0.2), self.job(2, "app", 0.1), self.job(3, "app", 0),
+                   self.job(4, "docs", 3), self.job(5, "docs", 5), self.job(6, "web", 4))
+        self.assertEqual([self.started() for _ in range(3)], [5, 1, 2])
+        self.done(1)
+        self.assertEqual(self.started(), 3)  # 5 still has its runner
+        self.done(5)
+        self.assertEqual(self.started(), 6)
+        self.done(6)
+        self.assertEqual(self.started(), 4)
+
+    def test_place_stays_taken_while_the_runner_has_another_job(self):
+        self.serve(self.job(1, "app", 0.1), self.job(2, "docs", 5), self.job(3, "docs", 0),
+                   self.job(4, "web", 3))
+        self.assertEqual(self.started(), 2)
+        self.broker._track_adopted(self.broker.in_flight[2][0], 3)
+        self.assertEqual(self.started(), 1)
+        self.done(3)
+        self.assertEqual(self.started(), 4)
+
+    def test_job_that_is_next_anyway_leaves_the_place_free(self):
+        self.serve(self.job(1, "app", 5), self.job(2, "app", 0), self.job(3, "docs", 3))
+        self.assertEqual((self.started(), self.went_first), (1, ""))
+        self.assertEqual((self.started(), self.went_first), (3, "waited 3h 0m"))
+
+    def test_priority_labels_and_the_fix_for_a_red_main_go_before_it(self):
+        fix, long_wait = self.job(2, "app", 0, branch="fix-main-x"), self.job(3, "docs", 5)
+        self.serve(self.job(1, "docs", 0, label="release"), fix, long_wait, self.job(4, "app", 0), red=True)
+        self.assertEqual((self.started(), self.went_first), (1, ""))
+        self.assertEqual((self.started(), self.went_first), (2, "main is failing"))
+        self.assertEqual((self.started(), self.went_first), (3, "waited 5h 0m"))
+        self.serve(fix, long_wait)  # main is green
+        self.assertEqual([self.started(), self.started()], [3, 2])
+
+    def test_fix_for_a_red_main_leaves_the_place_free(self):
+        self.serve(self.job(1, "app", 0), self.job(2, "docs", 5, branch="fix-main-x"), self.job(3, "web", 3),
+                   red=True)
+        self.assertEqual((self.started(), self.went_first), (2, "main is failing"))
+        self.assertEqual((self.started(), self.went_first), (3, "waited 3h 0m"))
+
+    def test_repo_at_its_cap_is_passed_over(self):
+        self.serve(self.job(1, "docs", 6, label="release"), self.job(2, "docs", 5), self.job(3, "web", 3),
+                   self.job(4, "app", 0), docs_cap=1)
+        self.assertEqual([self.started() for _ in range(3)], [1, 3, 4])
+
+    def test_job_that_no_runner_takes_leaves_the_place_to_the_others(self):
+        stuck = [self.job(number, "docs", 9) for number in (1, 2)]
+        self.serve(*stuck, self.job(3, "web", 3), self.job(4, "app", 0))
+        self.broker.config.idle_timeout = self.broker.config.idle_cooldown = 0
+        order = []
+        for _ in range(5):
+            order.append(self.started())
+            wait_idle(self.broker)
+        self.assertEqual(order, [1, 2, 3, 4, 4])
+        self.broker._went_ahead[1] -= 2 * 3600  # it has waited two more hours
+        self.assertEqual(self.started(), 1)
+
+    def test_job_whose_runner_cannot_start_does_not_hold_up_the_others(self):
+        self.serve(self.job(1, "docs", 5), self.job(2, "app", 0))
+        with mock.patch.object(self.github, "generate_jitconfig", side_effect=broker.GitHubError("HTTP 403", 403)):
+            self.assertEqual(self.started(), 1)
+            wait_idle(self.broker)
+        self.assertEqual(self.started(), 2)
+
+
 class TestArchLabel(unittest.TestCase):
     def test_arch_label_mapping(self):
         self.assertEqual(broker.arch_label("x86_64"), "X64")
@@ -1621,6 +1746,14 @@ class TestConfig(unittest.TestCase):
             with self.subTest(value), self.assertRaisesRegex(
                     broker.BrokerError, "acme/app: priority_level must be a whole number"):
                 self.load(repos=[{"name": "acme/app", "priority_level": value}])
+
+    def test_long_wait_hours_must_be_a_number_above_zero(self):
+        self.assertEqual([self.load(**settings).long_wait_hours for settings in
+                          ({}, {"long_wait_hours": 2}, {"long_wait_hours": 0.5})], [float("inf"), 2, 0.5])
+        for value in (0, -1, "2", True, None, [2], float("inf"), float("nan")):
+            with self.subTest(value), self.assertRaisesRegex(
+                    broker.BrokerError, "long_wait_hours must be a number above zero such as 2, not "):
+                self.load(long_wait_hours=value)
 
     def test_removed_scale_set_mode_stops_the_broker(self):
         repo = {"name": "example-owner/app"}
