@@ -26,8 +26,8 @@ the first job in this order that has a matching label and fits the [caps](#caps)
 5. then the oldest job
 
 Between two jobs of step 1 or two of step 2, the level decides and then the oldest; the branch makes no
-difference. With no levels set, step 3 has no effect. Just before starting, the broker checks that no other runner has
-taken the job.
+difference. With no levels set, step 3 has no effect. Just before starting, the broker checks that no other
+runner has taken the job.
 
 If the runner takes a different job, the broker counts it against that job and lets the passed-over job
 have another runner.
