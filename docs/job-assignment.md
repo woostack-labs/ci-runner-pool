@@ -5,6 +5,7 @@ its labels match, in no documented order. Newer jobs often go first. Labels are 
 over that choice.
 
 - [Which job goes next](#which-job-goes-next)
+- [When a runner cannot start](#when-a-runner-cannot-start)
 - [Labels](#labels): [run labels](#run-labels), [priority labels](#priority-labels), [architecture](#architecture)
 - [Priority level](#priority-level)
 - [Priority branch](#priority-branch)
@@ -18,7 +19,8 @@ over that choice.
 ## Which job goes next
 
 Every `poll_interval` seconds the broker lists unfinished jobs and starts at most one runner. It takes
-the first job in this order that has a matching label and fits the [caps](#caps):
+the first job in this order that has a matching label, fits the [caps](#caps) and isn't skipped because its
+[runner could not start](#when-a-runner-cannot-start):
 
 1. jobs on a [priority label](#priority-labels) before all others
 2. then, while a repository's main is failing, [its fix and its runs on main](#fix-a-failing-main-first)
@@ -37,6 +39,21 @@ have another runner.
 A persistent runner still registered on the repository can win jobs from the pool. It starts in 1 to 3
 seconds, while the broker polls every 20 and then starts a slot. To use only the pool, stop that runner's
 container without deregistering it.
+
+## When a runner cannot start
+
+If the broker can't start a job's runner, for example because GitHub refuses the runner configuration or
+Docker fails, it skips the job for a while and goes on with the next one in the order. The first time that
+is one `poll_interval`, so a single failed request costs the job little. Each further failure of the same job
+doubles it, up to `idle_cooldown`. With the default settings that is 20, 40, 80, 160, 320 and then
+600 seconds. After that the job has its ordinary place again.
+
+If every job fails, for example while GitHub or Docker is down, each is skipped and tried again in the same
+way. Once the fault is over, each job is tried again within `idle_cooldown` at the latest, as far as slots
+are free, and no restart is needed.
+
+The log says `could not start a runner for job <id>; skipping it for <n>s`, after a line with the reason. If
+only a slot can't be cleaned, the job isn't skipped, because that slot takes no job until it is clean.
 
 ## Labels
 

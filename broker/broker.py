@@ -246,7 +246,8 @@ class Config:
     poll_interval: int = 20
     idle_timeout: int = 240                          # kill a runner that got no job
     lost_race_grace: int = 60                        # min runner age before a lost-race teardown
-    idle_cooldown: int = 600                         # after an idle-timeout, skip that job this long
+    idle_cooldown: int = 600                         # after an idle-timeout, skip that job this long;
+                                                     # also the longest skip after a failed start
     long_wait_hours: float = math.inf                # a job that waited longer goes ahead, one at a time; inf = never
     job_poll_interval: int = 10
     slot_dir: str = "/app/slots"                     # rendered per-slot compose files live here
@@ -649,6 +650,7 @@ class Broker:
                       for i in range(config.slots)]
         self.in_flight = {}                     # job_id -> (slot, repo_name)
         self._cooldown = {}                     # job_id -> monotonic time until which it is skipped
+        self._start_skip = {}                   # job_id -> seconds it was skipped after its last failed start
         self._went_ahead = {}                   # job_id -> time it went ahead after a long wait
         self._private = {}                      # repo -> (monotonic time of the check, answer)
         self._problems = {}                     # (repo or slot, what failed) -> (monotonic time it was logged, HTTP status)
@@ -714,8 +716,8 @@ class Broker:
             return len(self.in_flight) + len(external), by_repo, set(self.in_flight)
 
     def _cooling_job_ids(self):
-        """Job ids skipped after an idle-timeout (e.g. a max-parallel matrix
-        shard GitHub lists as queued while its sibling runs)."""
+        """Job ids skipped after a failed start or an idle-timeout (e.g. a
+        max-parallel matrix shard GitHub lists as queued while its sibling runs)."""
         now = time.monotonic()
         with self._lock:
             for job_id in [j for j, until in self._cooldown.items() if until <= now]:
@@ -965,6 +967,7 @@ class Broker:
         pair_started = False  # only tear down a pair this assignment actually started
         keep_external = False  # slot held by a runner we do not track: hand it to the reaper
         cleanup_failed = False
+        skip = 0  # seconds to leave this job to the others
         try:
             # Re-check ownership, another runner may have it already.
             current = self.github.job_status(repo_cfg.name, job["id"])
@@ -1107,6 +1110,7 @@ class Broker:
                         last_busy_at = time.monotonic()
                     else:
                         outcome = "idle-timeout" if api_ok else "idle-unreadable"
+                        skip = self.config.idle_cooldown if api_ok else 0
                         break
                 if self._wake.wait(self.config.job_poll_interval):
                     self._wake.clear()
@@ -1114,6 +1118,11 @@ class Broker:
                 outcome = "stopped"
         except Exception as err:
             self.log(f"{repo_cfg.name}: assignment failed: {err}")
+            if not pair_started:
+                # Short at first, because the fault may pass; doubled each time it doesn't.
+                skip = min(self._start_skip.get(job["id"], 0) * 2 or self.config.poll_interval,
+                           self.config.idle_cooldown)
+                self._start_skip[job["id"]] = skip
         finally:
             if pair_started:
                 try:
@@ -1133,11 +1142,14 @@ class Broker:
                 slot.long_wait = False
                 slot.busy = keep_external or cleanup_failed
                 slot.cleanup_failed = cleanup_failed
-                if outcome == "idle-timeout" and self.config.idle_cooldown > 0:
-                    self._cooldown[job["id"]] = time.monotonic() + self.config.idle_cooldown
-            if outcome == "idle-timeout" and self.config.idle_cooldown > 0:
+                if skip:
+                    self._cooldown[job["id"]] = time.monotonic() + skip
+            if skip and outcome == "idle-timeout":
                 self.log(f"{repo_cfg.name}: job {job['id']} got no runner within the idle timeout; "
-                         f"not minting for it again for {self.config.idle_cooldown}s")
+                         f"not minting for it again for {skip}s")
+            elif skip:
+                self.log(f"{repo_cfg.name}: could not start a runner for job {job['id']}; "
+                         f"skipping it for {skip}s")
             self.log(f"{repo_cfg.name}: runner {runner_name or '(not started)'} done ({outcome})")
             self._wake.set()
 
