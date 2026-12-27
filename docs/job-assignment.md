@@ -8,6 +8,7 @@ over that choice.
 - [Labels](#labels): [run labels](#run-labels), [priority labels](#priority-labels), [architecture](#architecture)
 - [Priority level](#priority-level)
 - [Priority branch](#priority-branch)
+- [Fix a failing main first](#fix-a-failing-main-first)
 - [Keep workflows off the pool](#keep-workflows-off-the-pool)
 - [Caps](#caps)
 - [Several hosts](#several-hosts)
@@ -19,12 +20,13 @@ Every `poll_interval` seconds the broker lists unfinished jobs and starts at mos
 the first job in this order that has a matching label and fits the [caps](#caps):
 
 1. jobs on a [priority label](#priority-labels) before all others
-2. then jobs of the repository with the lowest [priority level](#priority-level)
-3. then jobs of a [priority branch](#priority-branch), except that the branch makes no difference between
-   jobs on a priority label
-4. then the oldest job
+2. then, while a repository's main is failing, [its fix and its runs on main](#fix-a-failing-main-first)
+3. then jobs of the repository with the lowest [priority level](#priority-level)
+4. then jobs of a [priority branch](#priority-branch)
+5. then the oldest job
 
-With no levels set, step 2 has no effect. Just before starting, the broker checks that no other runner has
+Between two jobs of step 1 or two of step 2, the level decides and then the oldest; the branch makes no
+difference. With no levels set, step 3 has no effect. Just before starting, the broker checks that no other runner has
 taken the job.
 
 If the runner takes a different job, the broker counts it against that job and lets the passed-over job
@@ -113,6 +115,7 @@ change. To undo it, remove the lines and restart.
   at its own `max_concurrent` doesn't hold up the others, so set it below `slots` to leave them room.
 - **Priority labels still come first.** A release of `acme/docs` goes before an ordinary job of `acme/app`.
   Between two releases, the level decides.
+- **So does the fix for a failing main**, in [repositories with a priority branch](#fix-a-failing-main-first).
 - **Running jobs are never stopped.** The level only decides which waiting job gets the next free slot.
 
 ## Priority branch
@@ -132,11 +135,38 @@ that a pull request can cause on the default branch, such as `workflow_run` or `
 reads the branch and event from GitHub's record of the run.
 
 - **Other jobs can wait a long time.** While these jobs fill the caps, all others wait except jobs on a
-  priority label and jobs of repositories with a lower [level](#priority-level) number. That includes
-  scheduled runs and the jobs of repositories without this setting.
+  priority label, jobs that [fix a failing main](#fix-a-failing-main-first) and jobs of repositories with a
+  lower [level](#priority-level) number. That includes scheduled runs and the jobs of repositories without
+  this setting.
 - **Running jobs are never stopped**, so these jobs still wait for a free slot.
 - **It is not a security boundary.** Anyone who can push to the repository can get a run in front, for
   example by changing a workflow file.
+
+## Fix a failing main first
+
+While a repository's main is failing, its fix goes before the ordinary jobs of every repository, whatever
+their [level](#priority-level). Main here means the repository's [priority branch](#priority-branch); a
+repository without one never gets this.
+
+**To mark a fix, name its branch.** The part after the last `/` must start with `fix-main-`, for example
+`someone/fix-main-login-test` or `fix-main-login-test`. Then open the pull request. No workflow, setting or
+restart is needed. Use [run labels](#run-labels), or GitHub may give the runner to another job of the
+repository.
+
+Two kinds of jobs then go first: those of `pull_request` runs from a marked branch, and those that count for
+the priority branch, such as the run after the merge.
+
+- **It starts** when a `push` run on main fails or times out. For each workflow, the newest finished run
+  counts. Cancelled and skipped runs don't count. While a failed run is repeated, the one before it counts.
+- **It ends** when the newest finished run of every workflow has passed. While main is green, the name has no
+  effect. A workflow that failed and no longer runs keeps main failing until 100 newer `push` runs on main
+  have finished, because the broker reads only the newest 100.
+- **Caps still apply and running jobs are never stopped**, so a fix waits for a free slot.
+- **Anyone who can push to the repository can use the name**, so it is not a security boundary.
+
+The broker asks GitHub about main only while that can change which job is next. If the request fails, the
+jobs keep their ordinary place and the log says `cannot tell whether main is failing`. When a job was moved
+ahead of others for this reason, its `started runner` line ends with `went first: main is failing`.
 
 ## Keep workflows off the pool
 

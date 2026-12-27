@@ -38,10 +38,11 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
-from job_order import choose_job
+from job_order import choose_job, main_is_red
 
 # --------------------------------------------------------------------------
 # logging (timestamps, one line per event; callers must never pass secrets)
@@ -439,6 +440,12 @@ class GitHub:
                  "event": run.get("event", ""), "branch": run.get("head_branch", "")}
                 for run, job in self._active_jobs(repo) if job.get("status") == "queued"]
 
+    def finished_push_runs(self, repo, branch):
+        """The newest 100 finished push runs on branch."""
+        return self.request(
+            "GET", f"/repos/{repo}/actions/runs?branch={urllib.parse.quote(branch, safe='')}"
+                   "&event=push&status=completed&per_page=100", cache=True)["workflow_runs"]
+
     def generate_jitconfig(self, repo, name, labels, work_folder):
         return self.request(
             "POST", f"/repos/{repo}/actions/runners/generate-jitconfig",
@@ -767,6 +774,17 @@ class Broker:
         self._private[repo] = (time.monotonic(), private)
         return private
 
+    def _main_is_red(self, repo_cfg):
+        """Whether checks fail on the repo's priority_branch. False if GitHub can't be asked."""
+        try:
+            red = main_is_red(self.github.finished_push_runs(repo_cfg.name, repo_cfg.priority_branch))
+            self._problem_over(repo_cfg.name, "main")
+            return red
+        except Exception as err:  # its jobs keep their ordinary place
+            self._log_problem(repo_cfg.name, "main",
+                              f"cannot tell whether {repo_cfg.priority_branch} is failing: {err}", err)
+            return False
+
     def poll_once(self):
         """Start at most one assignment (the job choose_job picks)."""
         self._reap_external_slots()
@@ -789,7 +807,8 @@ class Broker:
             except Exception as err:  # one repo must not stall the others
                 self._log_problem(repo_cfg.name, "poll", f"poll failed: {err}", err)
         chosen = choose_job(jobs_by_repo, self.config.repos, total, by_repo,
-                            in_flight_ids | self._cooling_job_ids(), self.config.max_concurrent)
+                            in_flight_ids | self._cooling_job_ids(), self.config.max_concurrent,
+                            self._main_is_red)
         if chosen is None:
             return False
         repo_cfg, job = chosen
@@ -970,7 +989,9 @@ class Broker:
             priority = repo_cfg.priority_labels_for(job)
             self.log(f"{repo_cfg.name}: started runner {runner_name} for job '{job.get('name', '')}' "
                      f"(slot {slot.project}"
-                     + (f", priority: {', '.join(priority)} only" if priority else "") + ")")
+                     + (f", priority: {', '.join(priority)} only" if priority else "")
+                     + (f", went first: {repo_cfg.priority_branch} is failing" if job.get("main_is_red") else "")
+                     + ")")
             # Teardown rule (learned from a production incident): once our
             # runner might be executing ANY job, never tear the pair down on
             # the say-so of the job we minted it for. A JIT runner takes any
@@ -1155,7 +1176,7 @@ class FakeGitHub:
     """In-process fake: queued jobs from a fixture, JIT configs on demand.
 
     Fixture: {"repos": {"owner/repo": {"private": true, "jobs": [{id, name,
-    labels, created_at}]}}} — job_status reports our runner after the first
+    labels, created_at}], "push_runs": []}}} — job_status reports our runner after the first
     poll, then completed, unless the fixture job says otherwise.
     """
 
@@ -1170,6 +1191,9 @@ class FakeGitHub:
 
     def queued_jobs(self, repo):
         return list(self.fixture.get("repos", {}).get(repo, {}).get("jobs", []))
+
+    def finished_push_runs(self, repo, branch):
+        return self.fixture["repos"][repo].get("push_runs", [])
 
     def generate_jitconfig(self, repo, name, labels, work_folder):
         self.jit_calls.append({"repo": repo, "name": name, "labels": labels, "work_folder": work_folder})
