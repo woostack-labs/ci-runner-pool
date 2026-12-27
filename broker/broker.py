@@ -38,8 +38,11 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+
+from job_order import choose_job, main_is_red
 
 # --------------------------------------------------------------------------
 # logging (timestamps, one line per event; callers must never pass secrets)
@@ -437,6 +440,12 @@ class GitHub:
                  "event": run.get("event", ""), "branch": run.get("head_branch", "")}
                 for run, job in self._active_jobs(repo) if job.get("status") == "queued"]
 
+    def finished_push_runs(self, repo, branch):
+        """The newest 100 finished push runs on branch."""
+        return self.request(
+            "GET", f"/repos/{repo}/actions/runs?branch={urllib.parse.quote(branch, safe='')}"
+                   "&event=push&status=completed&per_page=100", cache=True)["workflow_runs"]
+
     def generate_jitconfig(self, repo, name, labels, work_folder):
         return self.request(
             "POST", f"/repos/{repo}/actions/runners/generate-jitconfig",
@@ -467,58 +476,6 @@ class GitHub:
         return [{"id": job["id"], "name": job.get("name", ""),
                  "runner_name": job.get("runner_name") or "", "status": job["status"]}
                 for _run, job in self._active_jobs(repo) if job.get("status") == "in_progress"]
-
-
-# --------------------------------------------------------------------------
-# job selection (pure logic, unit-tested)
-# --------------------------------------------------------------------------
-
-def parse_ts(value):
-    return calendar.timegm(time.strptime(value, "%Y-%m-%dT%H:%M:%SZ"))
-
-
-def job_is_eligible(job, repo_cfg):
-    if repo_cfg.priority_labels_for(job) or repo_cfg.run_labels_for(job):
-        return True
-    wanted = {str(label).lower() for label in job.get("labels", [])}
-    return wanted.issubset(repo_cfg.advertised_labels())
-
-
-def choose_job(jobs_by_repo, repo_cfgs, running_total, running_by_repo, in_flight_ids, max_concurrent):
-    """Next eligible queued job across enabled repos, honoring caps.
-
-    Priority jobs (carrying one of their repo's priority_labels) go before
-    every other job. Within both groups the repo with the lowest
-    priority_level goes first. Within a level, ordinary jobs of their repo's
-    priority_branch go first, then the oldest job.
-
-    jobs_by_repo: {repo_name: {"private": bool, "jobs": [...]}}
-    Returns (RepoConfig, job) or None.
-    """
-    if running_total >= max_concurrent:
-        return None
-    best = None
-    for repo_cfg in repo_cfgs:
-        if not repo_cfg.enabled:
-            continue
-        info = jobs_by_repo.get(repo_cfg.name)
-        if not info or not info["private"]:
-            continue
-        if running_by_repo.get(repo_cfg.name, 0) >= repo_cfg.max_concurrent:
-            continue
-        for job in info["jobs"]:
-            if job["id"] in in_flight_ids or not job_is_eligible(job, repo_cfg):
-                continue
-            if repo_cfg.workflows and job.get("workflow_path") not in repo_cfg.workflows:
-                continue  # same label, excluded workflow (e.g. app-two production/release)
-            group = 0 if repo_cfg.priority_labels_for(job) else 1 if repo_cfg.on_priority_branch(job) else 2
-            key = (group > 0, repo_cfg.priority_level, group,
-                   parse_ts(job["created_at"]) if job.get("created_at") else 0)
-            if best is None or key < best[0]:
-                best = (key, repo_cfg, job)
-    if best is None:
-        return None
-    return best[1], best[2]
 
 
 # --------------------------------------------------------------------------
@@ -817,6 +774,17 @@ class Broker:
         self._private[repo] = (time.monotonic(), private)
         return private
 
+    def _main_is_red(self, repo_cfg):
+        """Whether checks fail on the repo's priority_branch. False if GitHub can't be asked."""
+        try:
+            red = main_is_red(self.github.finished_push_runs(repo_cfg.name, repo_cfg.priority_branch))
+            self._problem_over(repo_cfg.name, "main")
+            return red
+        except Exception as err:  # its jobs keep their ordinary place
+            self._log_problem(repo_cfg.name, "main",
+                              f"cannot tell whether {repo_cfg.priority_branch} is failing: {err}", err)
+            return False
+
     def poll_once(self):
         """Start at most one assignment (the job choose_job picks)."""
         self._reap_external_slots()
@@ -839,7 +807,8 @@ class Broker:
             except Exception as err:  # one repo must not stall the others
                 self._log_problem(repo_cfg.name, "poll", f"poll failed: {err}", err)
         chosen = choose_job(jobs_by_repo, self.config.repos, total, by_repo,
-                            in_flight_ids | self._cooling_job_ids(), self.config.max_concurrent)
+                            in_flight_ids | self._cooling_job_ids(), self.config.max_concurrent,
+                            self._main_is_red)
         if chosen is None:
             return False
         repo_cfg, job = chosen
@@ -1020,7 +989,9 @@ class Broker:
             priority = repo_cfg.priority_labels_for(job)
             self.log(f"{repo_cfg.name}: started runner {runner_name} for job '{job.get('name', '')}' "
                      f"(slot {slot.project}"
-                     + (f", priority: {', '.join(priority)} only" if priority else "") + ")")
+                     + (f", priority: {', '.join(priority)} only" if priority else "")
+                     + (f", went first: {repo_cfg.priority_branch} is failing" if job.get("main_is_red") else "")
+                     + ")")
             # Teardown rule (learned from a production incident): once our
             # runner might be executing ANY job, never tear the pair down on
             # the say-so of the job we minted it for. A JIT runner takes any
@@ -1205,7 +1176,7 @@ class FakeGitHub:
     """In-process fake: queued jobs from a fixture, JIT configs on demand.
 
     Fixture: {"repos": {"owner/repo": {"private": true, "jobs": [{id, name,
-    labels, created_at}]}}} — job_status reports our runner after the first
+    labels, created_at}], "push_runs": []}}} — job_status reports our runner after the first
     poll, then completed, unless the fixture job says otherwise.
     """
 
@@ -1220,6 +1191,9 @@ class FakeGitHub:
 
     def queued_jobs(self, repo):
         return list(self.fixture.get("repos", {}).get(repo, {}).get("jobs", []))
+
+    def finished_push_runs(self, repo, branch):
+        return self.fixture["repos"][repo].get("push_runs", [])
 
     def generate_jitconfig(self, repo, name, labels, work_folder):
         self.jit_calls.append({"repo": repo, "name": name, "labels": labels, "work_folder": work_folder})

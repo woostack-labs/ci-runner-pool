@@ -18,7 +18,8 @@ from unittest import mock
 
 import broker
 from broker import (AppAuth, Broker, Config, FakeExecutor, FakeGitHub, GitHub,
-                    RepoConfig, app_jwt, choose_job, parse_private_key, read_secret_file)
+                    RepoConfig, app_jwt, parse_private_key, read_secret_file)
+from job_order import choose_job, job_is_eligible
 
 def _der_length(n):
     if n < 128:
@@ -721,7 +722,7 @@ class TestPriorityLabels(unittest.TestCase):
         # and matches no runner this broker mints
         mixed = job(6, ["self-hosted", "app-one-release", "app-one-ci"], "2026-12-14T15:00:00Z")
         self.assertEqual(both.priority_labels_for(mixed), [])
-        self.assertFalse(broker.job_is_eligible(mixed, both))
+        self.assertFalse(job_is_eligible(mixed, both))
 
     def test_release_minted_ahead_of_older_queued_ci(self):
         logs = []
@@ -867,7 +868,7 @@ class TestOldestJobNotStarved(unittest.TestCase):
             return job(1, ["self-hosted", *labels], "2026-01-01T00:00:00Z")
 
         bound = with_labels("app-one-ci--9001")
-        self.assertTrue(broker.job_is_eligible(bound, repo))
+        self.assertTrue(job_is_eligible(bound, repo))
         self.assertEqual(b._runner_labels(repo, bound), sys_labels + ["app-one-ci--9001"])
         # ordinary and priority jobs keep their runners
         self.assertEqual(b._runner_labels(repo, with_labels("app-one-ci")), sys_labels + ["app-one-ci"])
@@ -877,7 +878,7 @@ class TestOldestJobNotStarved(unittest.TestCase):
         # beside the shared one (whose runner a plain job could take)
         for labels in (["other-ci--9001"], ["app-one-ci--"], ["app-one-release--9001"],
                        ["app-one-ci", "app-one-ci--9001"]):
-            self.assertFalse(broker.job_is_eligible(with_labels(*labels), repo), labels)
+            self.assertFalse(job_is_eligible(with_labels(*labels), repo), labels)
 
     def test_passed_over_job_gets_another_runner_at_once(self):
         self.check_passed_over([self.ci_job(1, False), self.ci_job(2, False)])
@@ -1047,6 +1048,110 @@ class TestPriorityLevel(unittest.TestCase):
         queue = ("app", "ci", "main"), ("web", "ci", "x")
         self.assertEqual(self.order(repos, *queue), [1, 2])
         self.assertEqual(self.order(repos, *queue, running={"acme/app": 1}), [2])
+
+
+class TestRedMain(unittest.TestCase):
+    """While a repository's main fails, its fix and its next run on main go first."""
+
+    FAILED, PASSED = [(1, "failure")], [(1, "failure"), (1, "success")]
+
+    def job(self, number, name, event="pull_request", branch="some-change", label="ci"):
+        return dict(job(number, ["self-hosted", f"{name}-{label}"], f"2026-01-01T00:{number:02d}:00Z"),
+                    event=event, branch=branch)
+
+    def fix(self, number, name="docs", branch="someone/fix-main-login-test"):
+        return self.job(number, name, branch=branch)
+
+    def on_main(self, number, name="docs", event="push"):
+        return self.job(number, name, event, "main")
+
+    def first(self, *jobs, docs=FAILED, web=(), docs_branch="main", fail=False):
+        """Id of the job that gets the next runner. docs, web: the finished
+        push runs on that repository's main, oldest first, as (workflow, conclusion)."""
+        runs = {"acme/app": (), "acme/docs": docs, "acme/web": web}
+
+        class RunsGitHub(FakeGitHub):
+            finished_push_runs = GitHub.finished_push_runs
+
+            def request(self, method, path, body=None, cache=False):
+                asked.append(path)
+                if fail:
+                    raise broker.GitHubError("HTTP 502 Bad Gateway", 502)
+                return {"workflow_runs": [
+                    {"run_number": number, "workflow_id": workflow, "conclusion": conclusion}
+                    for number, (workflow, conclusion) in enumerate(runs[path[len("/repos/"):].split("/actions")[0]])
+                ][::-1]}
+
+        asked = self.asked = []
+        self.logs = []
+        with tempfile.TemporaryDirectory() as tmp:
+            broker_obj, _github, _executor = make_broker(tmp, {}, logs=self.logs)
+            broker_obj.github = github = RunsGitHub({"repos": {
+                f"acme/{name}": {"private": True, "jobs": [j for j in jobs if j["labels"][1].startswith(name)]}
+                for name in ("app", "web", "docs")}})
+            broker_obj.config.repos = [
+                RepoConfig(f"acme/{name}", [f"{name}-ci"], priority_labels=[f"{name}-release"], **settings)
+                for name, settings in (("docs", {"priority_branch": docs_branch}),
+                                       ("web", {"priority_branch": "main", "priority_level": 2}),
+                                       ("app", {"priority_branch": "main", "priority_level": 1}))]
+            broker_obj.startup()
+            self.assertTrue(broker_obj.poll_once())
+            wait_idle(broker_obj)
+        return int(github.jit_calls[0]["name"].rsplit("-j", 1)[1])
+
+    def went_first(self):
+        return any("started runner" in ln and "went first: main is failing" in ln for ln in self.logs)
+
+    def test_fix_and_run_on_main_go_first_only_while_main_is_red(self):
+        for newer in (self.fix(2), self.fix(2, branch="fix-main-x"), self.on_main(2),
+                      self.on_main(2, event="workflow_dispatch")):
+            self.assertEqual(self.first(self.job(1, "app"), newer), 2, newer)
+            self.assertTrue(self.went_first())
+            for green in (self.PASSED, []):
+                self.assertEqual(self.first(self.job(1, "app"), newer, docs=green), 1, newer)
+                self.assertFalse(self.went_first())
+
+    def test_other_jobs_never_go_first(self):
+        for newer in (self.job(2, "docs"), self.fix(2, branch="fix-main"), self.fix(2, branch="fix-main-x/y"),
+                      self.fix(2, branch="my-fix-main-x"), self.job(2, "docs", "push", "fix-main-x"),
+                      self.job(2, "docs", "pull_request", "main")):
+            self.assertEqual(self.first(self.job(1, "app"), newer), 1, newer)
+            self.assertEqual(self.asked, [])
+        # nor in a repository without priority_branch
+        self.assertEqual(self.first(self.job(1, "app"), self.fix(2), docs_branch=""), 1)
+        self.assertEqual(self.asked, [])
+
+    def test_what_makes_main_red(self):
+        for runs, red in (([(1, "timed_out")], True),
+                          ([(1, "failure"), (1, "cancelled"), (1, "skipped")], True),
+                          ([(1, "success"), (1, "cancelled")], False),
+                          ([(1, "failure"), (2, "success")], True),
+                          ([(1, "failure"), (2, "failure"), (1, "success"), (2, "success")], False)):
+            self.assertEqual(self.first(self.job(1, "app"), self.fix(2), docs=runs), 2 if red else 1, runs)
+
+    def test_priority_label_goes_before_both(self):
+        self.assertEqual(self.first(self.fix(1), self.on_main(2), self.job(3, "docs", label="release")), 3)
+        self.assertEqual(self.asked, [])
+
+    def test_between_two_of_them_the_level_decides_then_the_oldest(self):
+        app = self.job(1, "app")
+        self.assertEqual(self.first(app, self.fix(2), self.fix(3, "web"), web=self.FAILED), 3)
+        self.assertEqual(self.first(app, self.fix(2), self.on_main(3)), 2)
+        self.assertEqual(self.first(app, self.on_main(2), self.fix(3)), 2)
+        # only the lower one's main is red
+        self.assertEqual(self.first(self.on_main(1, "web"), self.fix(2)), 2)
+
+    def test_github_is_asked_only_when_the_answer_matters(self):
+        self.first(self.job(1, "app"), self.fix(2), self.on_main(3))
+        self.assertEqual(self.asked, ["/repos/acme/docs/actions/runs?branch=main&event=push"
+                                      "&status=completed&per_page=100"])
+        self.assertEqual(self.first(self.fix(1), self.job(2, "docs")), 1)  # next in any case
+        self.assertEqual(self.asked, [])
+
+    def test_failed_request_leaves_the_ordinary_order(self):
+        self.assertEqual(self.first(self.job(1, "app"), self.fix(2), fail=True), 1)
+        self.assertEqual([ln for ln in self.logs if "502" in ln],
+                         ["acme/docs: cannot tell whether main is failing: HTTP 502 Bad Gateway"])
 
 
 class TestArchLabel(unittest.TestCase):
