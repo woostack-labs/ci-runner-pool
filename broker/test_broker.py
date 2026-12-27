@@ -995,6 +995,60 @@ class TestPriorityBranch(unittest.TestCase):
             self.assertEqual(Config.from_file(path).repos[0].priority_branch, "main")
 
 
+class TestPriorityLevel(unittest.TestCase):
+    """Repositories with a lower priority_level go first."""
+
+    def repo(self, name, **settings):
+        return RepoConfig(f"acme/{name}", [f"{name}-ci"], True, 2, priority_labels=[f"{name}-release"],
+                          priority_branch="main", **settings)
+
+    def order(self, repos, *queue, running=None):
+        """Job ids in the order they are picked. queue: (repo name, label
+        suffix, branch) of each job, oldest first; ids count from 1."""
+        by_repo = {repo.name: {"private": True, "jobs": []} for repo in repos}
+        for number, (name, suffix, branch) in enumerate(queue, 1):
+            by_repo[f"acme/{name}"]["jobs"].append(
+                dict(job(number, ["self-hosted", f"{name}-{suffix}"], f"2026-01-01T00:{number:02d}:00Z"),
+                     event="push", branch=branch))
+        picks = []
+        while chosen := choose_job(by_repo, repos, 1, running or {}, set(picks), 2):
+            picks.append(chosen[1]["id"])
+        return picks
+
+    def test_three_levels(self):
+        repos = [self.repo("unset"), self.repo("second", priority_level=2), self.repo("app", priority_level=1)]
+        self.assertEqual(self.order(repos, ("unset", "ci", "main"), ("unset", "ci", "x"),
+                                    ("second", "ci", "main"), ("second", "ci", "x"),
+                                    ("app", "ci", "x"), ("app", "ci", "main")), [6, 5, 3, 4, 1, 2])
+
+    def test_shared_level_branch_first_then_oldest(self):
+        repos = [self.repo("web", priority_level=2), self.repo("api", priority_level=2),
+                 self.repo("unset")]
+        self.assertEqual(self.order(repos, ("unset", "ci", "main"), ("web", "ci", "x"), ("api", "ci", "x"),
+                                    ("web", "ci", "x"), ("api", "ci", "main"), ("web", "ci", "main")),
+                         [5, 6, 2, 3, 4, 1])
+
+    def test_without_levels_the_order_is_as_before(self):
+        # priority labels (their branch doesn't matter), priority branch, the
+        # rest, each oldest first across repositories
+        self.assertEqual(self.order([self.repo("app"), self.repo("web")],
+                                    ("web", "ci", "x"), ("app", "ci", "x"), ("web", "ci", "main"),
+                                    ("app", "ci", "main"), ("app", "release", "x"), ("web", "release", "main")),
+                         [5, 6, 3, 4, 1, 2])
+
+    def test_priority_labels_go_first_then_by_level(self):
+        repos = [self.repo("app", priority_level=1), self.repo("web", priority_level=2), self.repo("unset")]
+        self.assertEqual(self.order(repos, ("app", "ci", "main"), ("unset", "release", "x"),
+                                    ("web", "release", "x"), ("app", "release", "x")), [4, 3, 2, 1])
+
+    def test_repo_at_its_cap_does_not_hold_up_a_lower_one(self):
+        repos = [self.repo("app", priority_level=1), self.repo("web", priority_level=2)]
+        repos[0].max_concurrent = 1
+        queue = ("app", "ci", "main"), ("web", "ci", "x")
+        self.assertEqual(self.order(repos, *queue), [1, 2])
+        self.assertEqual(self.order(repos, *queue, running={"acme/app": 1}), [2])
+
+
 class TestArchLabel(unittest.TestCase):
     def test_arch_label_mapping(self):
         self.assertEqual(broker.arch_label("x86_64"), "X64")
@@ -1453,6 +1507,15 @@ class TestConfig(unittest.TestCase):
             with open(path, "w") as fh:
                 json.dump(settings, fh)
             return Config.from_file(path)
+
+    def test_priority_level_must_be_a_whole_number(self):
+        repos = [{"name": "acme/app", "priority_level": 1}, {"name": "acme/web", "priority_level": 0},
+                 {"name": "acme/docs"}]
+        self.assertEqual([repo.priority_level for repo in self.load(repos=repos).repos], [1, 0, float("inf")])
+        for value in ("1", "high", 1.5, True, None, [1]):
+            with self.subTest(value), self.assertRaisesRegex(
+                    broker.BrokerError, "acme/app: priority_level must be a whole number"):
+                self.load(repos=[{"name": "acme/app", "priority_level": value}])
 
     def test_removed_scale_set_mode_stops_the_broker(self):
         repo = {"name": "example-owner/app"}
