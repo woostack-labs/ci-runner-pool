@@ -579,6 +579,72 @@ class TestIdleCooldown(unittest.TestCase):
             self.assertEqual(len(github.jit_calls), 2)
 
 
+class TestFailedStart(unittest.TestCase):
+    """A job whose runner can't be started is skipped, so the others get their turn."""
+
+    def setUp(self):
+        self.logs, self.now = [], 1000.0
+        patch = mock.patch("broker.time.monotonic", lambda: self.now)
+        patch.start()
+        self.addCleanup(patch.stop)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        jobs = [dict(job(number, ["self-hosted", "app-ci"], f"2026-12-27T10:0{number}:00Z"), never_starts=True)
+                for number in (1, 2, 3)]
+        self.broker, self.github, _executor = make_broker(
+            tmp.name, {"repos": {"acme/app": {"private": True, "jobs": jobs}}}, logs=self.logs)
+        self.broker.config.repos = [RepoConfig("acme/app", ["app-ci"], True, 2)]
+        self.broker.config.poll_interval = 20
+        self.refused = {1}  # jobs GitHub refuses the runner configuration for
+        answer = self.github.generate_jitconfig
+
+        def generate_jitconfig(repo, name, *args):
+            self.tried = int(name.rpartition("-j")[2])
+            if self.tried in self.refused:
+                raise broker.GitHubError("HTTP 422", 422)
+            queue = self.github.fixture["repos"][repo]
+            queue["jobs"] = [j for j in queue["jobs"] if j["id"] != self.tried]
+            return answer(repo, name, *args)
+        self.github.generate_jitconfig = generate_jitconfig
+        self.broker.startup()
+
+    def poll(self):
+        """Id of the job this poll tries to start a runner for, or None."""
+        if not self.broker.poll_once():
+            return None
+        wait_idle(self.broker)
+        return self.tried
+
+    def test_does_not_hold_up_the_others(self):
+        self.assertEqual([self.poll() for _ in range(4)], [1, 2, 3, None])
+        self.assertIn("acme/app: could not start a runner for job 1; skipping it for 20s", self.logs)
+
+    def test_skipped_longer_each_time_up_to_idle_cooldown(self):
+        tries = []
+        for self.now in range(0, 2400, 20):
+            if self.poll() == 1:
+                tries.append(self.now)
+        self.assertEqual(tries, [0, 20, 60, 140, 300, 620, 1220, 1820])
+
+    def test_one_failed_request_costs_one_poll_interval(self):
+        self.assertEqual(self.poll(), 1)
+        self.refused = set()
+        self.now += 20
+        self.assertEqual(self.poll(), 1)
+
+    def test_pool_recovers_when_every_start_failed(self):
+        self.refused = {1, 2, 3}
+        for _ in range(180):  # an hour in which nothing starts
+            self.poll()
+            self.now += 20
+        self.refused = set()
+        served = []
+        for _ in range(30):  # idle_cooldown
+            served.append(self.poll())
+            self.now += 20
+        self.assertEqual({1, 2, 3} - set(served), set())
+
+
 class TestExternalCapAccounting(unittest.TestCase):
     def test_restart_counts_busy_leftover_runner_against_repo_cap(self):
         jobs = [job(1001, ["self-hosted", "app-one-ci"], "2026-01-01T00:00:00Z")]

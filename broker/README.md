@@ -63,7 +63,7 @@ real files on the host only.
 | `poll_interval` | `20` | Seconds between polls, at least 5. |
 | `job_poll_interval` | `10` | Seconds between status checks of a started runner. |
 | `idle_timeout` | `240` | Seconds a runner may go without a job before it is removed. |
-| `idle_cooldown` | `600` | Seconds a job is skipped after its runner hit `idle_timeout`. `0` turns this off. |
+| `idle_cooldown` | `600` | Seconds a job is skipped after its runner hit `idle_timeout`, and the most it is skipped after its [runner could not be started](../docs/job-assignment.md#when-a-runner-cannot-start). `0` turns both off. |
 | `long_wait_hours` | none | Hours, above zero; `0.5` works too. A job that has waited longer [goes before those of every level](../docs/job-assignment.md#long-waits), one at a time. |
 | `lost_race_grace` | `60` | Seconds a runner must have existed before it can be removed because another runner took its job. |
 | `runner_image` | `ci-runner-pool-runner:jit` | Image used to empty workspaces and `/tmp`. Keep it equal to the runner image in `slot.compose.template.yaml`. |
@@ -149,6 +149,7 @@ Use cron on macOS and Linux. On Windows, put the commands in a script and schedu
 | `took a different job` | Normal with shared labels. The broker follows that job to its end. |
 | `done (lost-race)` | Another runner took the job, and this one was idle. Normal while a [persistent runner](../docs/job-assignment.md#which-job-goes-next) serves the same repository. |
 | `got no runner within the idle timeout` | GitHub listed the job as queued but didn't hand it out, for example because of `max-parallel` in a matrix. The broker tries again after `idle_cooldown`. |
+| `could not start a runner for job` | The `assignment failed` line before it has the reason. The broker serves other jobs and [tries this one again](../docs/job-assignment.md#when-a-runner-cannot-start) by itself. |
 | `not private on GitHub`, `cannot confirm that it is private` | The repository gets no runner. The broker asks again every minute and logs a lasting problem once an hour. If the check keeps failing, see whether the App still covers the repository. |
 | `could not remove old containers or empty the workspace and /tmp` | The slot takes no job. The broker keeps trying and logs `clean again`. The reason is in the same line. |
 | The host's disk fills up | See [Disk space](#disk-space). |
