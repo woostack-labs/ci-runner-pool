@@ -247,6 +247,7 @@ class Config:
     idle_timeout: int = 240                          # kill a runner that got no job
     lost_race_grace: int = 60                        # min runner age before a lost-race teardown
     idle_cooldown: int = 600                         # after an idle-timeout, skip that job this long
+    long_wait_hours: float = math.inf                # a job that waited longer goes ahead, one at a time; inf = never
     job_poll_interval: int = 10
     slot_dir: str = "/app/slots"                     # rendered per-slot compose files live here
     template_file: str = "slot.compose.template.yaml"
@@ -278,6 +279,7 @@ class Config:
         cfg.idle_timeout = int(raw.get("idle_timeout", cfg.idle_timeout))
         cfg.lost_race_grace = max(0, int(raw.get("lost_race_grace", cfg.lost_race_grace)))
         cfg.idle_cooldown = max(0, int(raw.get("idle_cooldown", cfg.idle_cooldown)))
+        cfg.long_wait_hours = raw.get("long_wait_hours", cfg.long_wait_hours)
         cfg.job_poll_interval = int(raw.get("job_poll_interval", cfg.job_poll_interval))
         cfg.slot_dir = raw.get("slot_dir", cfg.slot_dir)
         cfg.template_file = raw.get("template_file", cfg.template_file)
@@ -298,6 +300,10 @@ class Config:
             raise BrokerError("max_concurrent and slots must be at least 1")
         if cfg.slots > cfg.max_concurrent:
             raise BrokerError("slots cannot exceed max_concurrent (raise the cap first)")
+        if "long_wait_hours" in raw and not (type(cfg.long_wait_hours) in (int, float)
+                                             and 0 < cfg.long_wait_hours < math.inf):
+            raise BrokerError("long_wait_hours must be a number above zero such as 2, "
+                              f"not {json.dumps(cfg.long_wait_hours)}")
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,40}", cfg.slot_project_prefix):
             raise BrokerError(f"slot_project_prefix {cfg.slot_project_prefix!r} must be lowercase letters/digits/hyphens")
         for repo_cfg in cfg.repos:
@@ -491,6 +497,7 @@ class Slot:
     busy: bool = False
     external: bool = False  # a previous broker's runner is still busy; do not touch this slot
     external_repo: str = ""  # repo of that busy runner; it counts against the repo's cap
+    long_wait: bool = False  # its runner was started for a job that went ahead after a long wait
     cleanup_failed: bool = False  # out of use (and busy) until its cleanup works
 
     @property
@@ -642,6 +649,7 @@ class Broker:
                       for i in range(config.slots)]
         self.in_flight = {}                     # job_id -> (slot, repo_name)
         self._cooldown = {}                     # job_id -> monotonic time until which it is skipped
+        self._went_ahead = {}                   # job_id -> time it went ahead after a long wait
         self._private = {}                      # repo -> (monotonic time of the check, answer)
         self._problems = {}                     # (repo or slot, what failed) -> (monotonic time it was logged, HTTP status)
         self._lock = threading.Lock()
@@ -734,6 +742,9 @@ class Broker:
             if slot.busy or job["id"] in self.in_flight:
                 return False
             slot.busy = True
+            if "waited" in job:
+                slot.long_wait = True
+                self._went_ahead[job["id"]] = time.time()
             self.in_flight[job["id"]] = (slot, repo_cfg.name)
         thread = threading.Thread(target=self._run_assignment, args=(slot, repo_cfg, job), daemon=True)
         self._threads.append(thread)
@@ -806,9 +817,12 @@ class Broker:
                 self._problem_over(repo_cfg.name, "poll")
             except Exception as err:  # one repo must not stall the others
                 self._log_problem(repo_cfg.name, "poll", f"poll failed: {err}", err)
+        with self._lock:  # one runner at a time goes to a job that waited long
+            place_taken = any(s.long_wait for s in self.slots)
         chosen = choose_job(jobs_by_repo, self.config.repos, total, by_repo,
                             in_flight_ids | self._cooling_job_ids(), self.config.max_concurrent,
-                            self._main_is_red)
+                            self._main_is_red,
+                            math.inf if place_taken else self.config.long_wait_hours * 3600, self._went_ahead)
         if chosen is None:
             return False
         repo_cfg, job = chosen
@@ -987,10 +1001,12 @@ class Broker:
             self.executor.up_pair(slot)
             pair_started = True
             priority = repo_cfg.priority_labels_for(job)
+            minutes = job.get("waited", 0) // 60
             self.log(f"{repo_cfg.name}: started runner {runner_name} for job '{job.get('name', '')}' "
                      f"(slot {slot.project}"
                      + (f", priority: {', '.join(priority)} only" if priority else "")
                      + (f", went first: {repo_cfg.priority_branch} is failing" if job.get("main_is_red") else "")
+                     + (f", went first: waited {minutes // 60}h {minutes % 60}m" if "waited" in job else "")
                      + ")")
             # Teardown rule (learned from a production incident): once our
             # runner might be executing ANY job, never tear the pair down on
@@ -1114,6 +1130,7 @@ class Broker:
             self._problem_over(repo_cfg.name, runner_name)
             with self._lock:
                 self.in_flight.pop(self._in_flight_key(slot), None)
+                slot.long_wait = False
                 slot.busy = keep_external or cleanup_failed
                 slot.cleanup_failed = cleanup_failed
                 if outcome == "idle-timeout" and self.config.idle_cooldown > 0:

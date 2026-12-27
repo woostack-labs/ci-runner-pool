@@ -1,6 +1,7 @@
 """Job selection: which queued job gets the next runner (pure logic, unit-tested)."""
 
 import calendar
+import math
 import time
 
 # Conclusions of a finished run that say whether main is red. Others, such as
@@ -39,7 +40,7 @@ def can_fix_main(job, repo_cfg):
 
 
 def choose_job(jobs_by_repo, repo_cfgs, running_total, running_by_repo, in_flight_ids, max_concurrent,
-               repo_is_red=lambda repo_cfg: False):
+               repo_is_red=lambda repo_cfg: False, long_wait=math.inf, went_ahead=None):
     """Next eligible queued job across enabled repos, honoring caps.
 
     Priority jobs (carrying one of their repo's priority_labels) go before
@@ -51,13 +52,19 @@ def choose_job(jobs_by_repo, repo_cfgs, running_total, running_by_repo, in_fligh
     level and then age. repo_is_red(repo_cfg) asks GitHub, so it is called
     only while the answer can change the choice.
 
+    After those goes the job that has waited longest, if that is more than
+    long_wait seconds. For a job that already went ahead this way, the wait
+    counts from then (went_ahead: {job id: time}), so one that no runner takes
+    leaves the place to the others.
+
     jobs_by_repo: {repo_name: {"private": bool, "jobs": [...]}}
-    Returns (RepoConfig, job) or None. The job has "main_is_red" set if it
-    went before the job that would otherwise be next.
+    Returns (RepoConfig, job) or None. A job that went before the one that
+    would otherwise be next has "main_is_red" or "waited" (in seconds) set.
     """
     if running_total >= max_concurrent:
         return None
     best = None
+    longest = None  # the job that has waited longest, as (key, RepoConfig, job)
     fixes = {}  # repo name -> its first job that can fix main, as (key, RepoConfig, job)
     for repo_cfg in repo_cfgs:
         if not repo_cfg.enabled:
@@ -77,17 +84,28 @@ def choose_job(jobs_by_repo, repo_cfgs, running_total, running_by_repo, in_fligh
             key = (group > 0, repo_cfg.priority_level, group, created)
             if best is None or key < best[0]:
                 best = (key, repo_cfg, job)
+            if created:
+                key = (max(created, (went_ahead or {}).get(job["id"], 0)), key)
+                if longest is None or key < longest[0]:
+                    longest = (key, repo_cfg, job)
             key = (repo_cfg.priority_level, created)
             if can_fix_main(job, repo_cfg) and (repo_cfg.name not in fixes or key < fixes[repo_cfg.name][0]):
                 fixes[repo_cfg.name] = (key, repo_cfg, job)
     if best is None:
         return None
     _key, best_cfg, best_job = best
-    if not best_cfg.priority_labels_for(best_job):
-        ordered = sorted(fixes.values(), key=lambda fix: fix[0])
-        if ordered and ordered[-1][2] is best_job:
-            ordered.pop()  # next with either answer
-        for _key, repo_cfg, job in ordered:
-            if repo_is_red(repo_cfg):
-                return repo_cfg, job if job is best_job else {**job, "main_is_red": True}
+    if best_cfg.priority_labels_for(best_job):
+        return best_cfg, best_job
+    now = time.time()
+    if longest and (longest[2] is best_job or now - longest[0][0] <= long_wait):
+        longest = None  # next anyway, or not long enough
+    ordered = sorted(fixes.values(), key=lambda fix: fix[0])
+    if longest is None and ordered and ordered[-1][2] is best_job:
+        ordered.pop()  # next with either answer
+    for _key, repo_cfg, job in ordered:
+        if repo_is_red(repo_cfg):
+            return repo_cfg, job if longest is None and job is best_job else {**job, "main_is_red": True}
+    if longest:
+        _key, repo_cfg, job = longest
+        return repo_cfg, {**job, "waited": int(now - parse_ts(job["created_at"]))}
     return best_cfg, best_job
